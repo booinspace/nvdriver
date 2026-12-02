@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -89,6 +90,16 @@ def parse_symvers(path: Path) -> dict[str, str]:
     return out
 
 
+def module_crc_checks_enabled() -> bool:
+    config = Path(os.environ.get(
+        "NVDRIVER_KERNEL_CONFIG",
+        f"/lib/modules/{os.uname().release}/build/.config",
+    ))
+    return not config.is_file() or "# CONFIG_MODVERSIONS is not set" not in (
+        config.read_text().splitlines()
+    )
+
+
 def main() -> int:
     for p in (RUST_OBJ, NVIDIA_RS_KO, NVIDIA_RS_SYMVERS, BRIDGE_KO, BRIDGE_SYMVERS):
         if not p.exists():
@@ -106,13 +117,14 @@ def main() -> int:
     required_from_nvidia = sorted((stock_ms_und | stock_drm_und) & stock_nv_def)
     drm_from_modeset = sorted(stock_drm_und & stock_ms_def)
 
-    stock_ms_crcs = parse_modversions(stock_modeset_ko)
-    stock_drm_crcs = parse_modversions(stock_drm_ko)
+    crc_enabled = module_crc_checks_enabled()
+    stock_ms_crcs = parse_modversions(stock_modeset_ko) if crc_enabled else {}
+    stock_drm_crcs = parse_modversions(stock_drm_ko) if crc_enabled else {}
     stock_required_crcs = {**stock_drm_crcs, **stock_ms_crcs}
 
     bridge_symvers = parse_symvers(BRIDGE_SYMVERS)
     bridge_def, bridge_und = parse_elf_symbols(BRIDGE_KO)
-    bridge_modvers = parse_modversions(BRIDGE_KO)
+    bridge_modvers = parse_modversions(BRIDGE_KO) if crc_enabled else {}
 
     # Shared kernel-compat helpers (e.g. nv_vma_start_write on Linux 7.0) are
     # exported once by nvidia_rs_uvm_bridge.ko so both bridge modules can be
@@ -138,7 +150,7 @@ def main() -> int:
     crc_mismatches = [
         {"symbol": s, "stock_crc": stock_required_crcs.get(s), "bridge_crc": combined_symvers.get(s)}
         for s in required_from_nvidia
-        if stock_required_crcs.get(s) != combined_symvers.get(s)
+        if crc_enabled and stock_required_crcs.get(s) != combined_symvers.get(s)
     ]
 
     bridge_nv_rs_imports = sorted(s for s in bridge_und if s.startswith("nv_rs_modeset_"))
@@ -147,26 +159,27 @@ def main() -> int:
     bridge_to_nv_rs_crc_mismatches = [
         {"symbol": s, "bridge_crc": bridge_modvers.get(s), "nv_rs_crc": nv_rs_symvers.get(s)}
         for s in bridge_nv_rs_imports
-        if bridge_modvers.get(s) != nv_rs_symvers.get(s)
+        if crc_enabled and bridge_modvers.get(s) != nv_rs_symvers.get(s)
     ]
     nv_rs_direct_collisions = sorted(s for s in nv_rs_symvers if s in required_from_nvidia)
 
     checks = {
         "stock_required_nvidia_symbol_count_nonzero": len(required_from_nvidia) > 0,
         "all_stock_modeset_drm_nvidia_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
-        "all_stock_modeset_drm_modversions_crcs_match": len(crc_mismatches) == 0,
+        "all_stock_modeset_drm_modversions_crcs_match": len(crc_mismatches) == 0 if crc_enabled else None,
         "all_bridge_rust_ffi_handlers_linked_and_exported": (
             len(bridge_nv_rs_imports) == 8
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),
-        "bridge_to_nvidia_rs_modversions_crcs_match": len(bridge_to_nv_rs_crc_mismatches) == 0,
+        "bridge_to_nvidia_rs_modversions_crcs_match": len(bridge_to_nv_rs_crc_mismatches) == 0 if crc_enabled else None,
         "no_direct_nvidia_get_rm_ops_collision_in_nvidia_rs": len(nv_rs_direct_collisions) == 0,
     }
-    passed = all(checks.values())
+    passed = all(result for result in checks.values() if result is not None)
 
     report = {
         "passed": passed,
+        "module_crc_checks_enabled": crc_enabled,
         "stock_modeset_ko": str(stock_modeset_ko),
         "stock_drm_ko": str(stock_drm_ko),
         "stock_nvidia_ko": str(stock_nv_ko),
@@ -174,7 +187,7 @@ def main() -> int:
         "drm_from_modeset": drm_from_modeset,
         "required_symbol_count": len(required_from_nvidia),
         "bridge_exported_count": len(required_from_nvidia) - len(missing_bridge_exports),
-        "exact_crc_match_count": len(required_from_nvidia) - len(crc_mismatches),
+        "exact_crc_match_count": len(required_from_nvidia) - len(crc_mismatches) if crc_enabled else None,
         "rust_ffi_backing_count": len(bridge_nv_rs_imports),
         "symbol_crcs": {
             s: {"stock": stock_required_crcs.get(s), "bridge": combined_symvers.get(s)}
@@ -192,6 +205,7 @@ def main() -> int:
     REPORT_OUT.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({
         "passed": passed,
+        "module_crc_checks_enabled": crc_enabled,
         "required_symbols": len(required_from_nvidia),
         "exact_crc_matches": report["exact_crc_match_count"],
         "rust_ffi_backing": report["rust_ffi_backing_count"],

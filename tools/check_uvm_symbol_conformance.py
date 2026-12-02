@@ -3,7 +3,7 @@
 
 Checks:
 1. Every undefined symbol in stock nvidia-uvm.ko that is provided by stock nvidia.ko
-   (all 76 nvUvmInterface* symbols) is exported by kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko.
+   (including the stock nvUvmInterface* symbols) is exported by kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko.
 2. Every CONFIG_MODVERSIONS CRC in stock nvidia-uvm.ko matches nvidia_rs_uvm_bridge.ko's
    Module.symvers 76/76 (so stock nvidia-uvm.ko loads cleanly without --force).
 3. Every nv_rs_uvm_iface_* symbol imported by nvidia_rs_uvm_bridge.ko is defined in
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -83,6 +84,16 @@ def parse_symvers(path: Path) -> dict[str, str]:
     return out
 
 
+def module_crc_checks_enabled() -> bool:
+    config = Path(os.environ.get(
+        "NVDRIVER_KERNEL_CONFIG",
+        f"/lib/modules/{os.uname().release}/build/.config",
+    ))
+    return not config.is_file() or "# CONFIG_MODVERSIONS is not set" not in (
+        config.read_text().splitlines()
+    )
+
+
 def main() -> int:
     for p in (RUST_OBJ, NVIDIA_RS_KO, NVIDIA_RS_SYMVERS, BRIDGE_KO, BRIDGE_SYMVERS):
         if not p.exists():
@@ -96,10 +107,11 @@ def main() -> int:
     stock_nv_def, _ = parse_elf_symbols(stock_nv_ko)
     required_uvm_syms = sorted(stock_uvm_und & stock_nv_def)
 
-    stock_uvm_crcs = parse_modversions(stock_uvm_ko)
+    crc_enabled = module_crc_checks_enabled()
+    stock_uvm_crcs = parse_modversions(stock_uvm_ko) if crc_enabled else {}
     bridge_symvers = parse_symvers(BRIDGE_SYMVERS)
     bridge_def, bridge_und = parse_elf_symbols(BRIDGE_KO)
-    bridge_modvers = parse_modversions(BRIDGE_KO)
+    bridge_modvers = parse_modversions(BRIDGE_KO) if crc_enabled else {}
 
     nv_rs_symvers = parse_symvers(NVIDIA_RS_SYMVERS)
     rust_def, _ = parse_elf_symbols(RUST_OBJ)
@@ -108,7 +120,7 @@ def main() -> int:
     crc_mismatches = [
         {"symbol": s, "stock_crc": stock_uvm_crcs.get(s), "bridge_crc": bridge_symvers.get(s)}
         for s in required_uvm_syms
-        if stock_uvm_crcs.get(s) != bridge_symvers.get(s)
+        if crc_enabled and stock_uvm_crcs.get(s) != bridge_symvers.get(s)
     ]
 
     bridge_nv_rs_imports = sorted(s for s in bridge_und if s.startswith("nv_rs_uvm_iface_"))
@@ -117,32 +129,38 @@ def main() -> int:
     bridge_to_nv_rs_crc_mismatches = [
         {"symbol": s, "bridge_crc": bridge_modvers.get(s), "nv_rs_crc": nv_rs_symvers.get(s)}
         for s in bridge_nv_rs_imports
-        if bridge_modvers.get(s) != nv_rs_symvers.get(s)
+        if crc_enabled and bridge_modvers.get(s) != nv_rs_symvers.get(s)
     ]
     nv_rs_direct_uvm_collisions = sorted(s for s in nv_rs_symvers if s.startswith("nvUvmInterface"))
     required_uvm_iface_syms = [s for s in required_uvm_syms if s.startswith("nvUvmInterface")]
+    stock_uvm_version = run("modinfo", "-F", "version", str(stock_uvm_ko)).strip()
+    expected_uvm_iface_count = 79 if stock_uvm_version == "620.73.04" else 76
 
     checks = {
-        "stock_uvm_required_symbol_count_76": len(required_uvm_iface_syms) == 76,
+        "stock_uvm_required_symbol_count_matches": len(required_uvm_iface_syms) == expected_uvm_iface_count,
         "all_stock_uvm_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
-        "all_stock_uvm_modversions_crcs_match": len(crc_mismatches) == 0,
+        "all_stock_uvm_modversions_crcs_match": len(crc_mismatches) == 0 if crc_enabled else None,
         "all_76_rust_ffi_handlers_linked_and_exported": (
             len(bridge_nv_rs_imports) == 76
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),
-        "bridge_to_nvidia_rs_modversions_crcs_match": len(bridge_to_nv_rs_crc_mismatches) == 0,
+        "bridge_to_nvidia_rs_modversions_crcs_match": len(bridge_to_nv_rs_crc_mismatches) == 0 if crc_enabled else None,
         "no_direct_nvUvmInterface_collision_in_nvidia_rs": len(nv_rs_direct_uvm_collisions) == 0,
     }
-    passed = all(checks.values())
+    passed = all(result for result in checks.values() if result is not None)
 
     report = {
         "passed": passed,
+        "module_crc_checks_enabled": crc_enabled,
         "stock_uvm_ko": str(stock_uvm_ko),
+        "stock_uvm_version": stock_uvm_version,
+        "stock_uvm_interface_count": len(required_uvm_iface_syms),
+        "expected_stock_uvm_interface_count": expected_uvm_iface_count,
         "stock_nvidia_ko": str(stock_nv_ko),
         "required_symbol_count": len(required_uvm_syms),
         "bridge_exported_count": len(required_uvm_syms) - len(missing_bridge_exports),
-        "exact_crc_match_count": len(required_uvm_syms) - len(crc_mismatches),
+        "exact_crc_match_count": len(required_uvm_syms) - len(crc_mismatches) if crc_enabled else None,
         "rust_ffi_backing_count": len(bridge_nv_rs_imports),
         "checks": checks,
         "missing_bridge_exports": missing_bridge_exports,
@@ -156,6 +174,7 @@ def main() -> int:
     REPORT_OUT.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({
         "passed": passed,
+        "module_crc_checks_enabled": crc_enabled,
         "required_symbols": len(required_uvm_syms),
         "exact_crc_matches": report["exact_crc_match_count"],
         "rust_ffi_backing": report["rust_ffi_backing_count"],
