@@ -55,6 +55,7 @@ pub const fn msgq_head_reg(queue_id: u32) -> Option<u32> {
 /// GSP-RM wire protocol ABI version (`R580` = 580.178.04 legacy 0x30 XOR-checksum framing;
 /// `R620` = 620.70.06 MCTP + NVDM + GMCAPI framing from `message_queue_priv.h`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum GspAbiVersion {
     /// NVIDIA 580.178.04 (`0x30`-byte `GSP_MSG_QUEUE_ELEMENT` with XOR-fold checksum).
     R580,

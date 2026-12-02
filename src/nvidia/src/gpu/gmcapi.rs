@@ -68,8 +68,12 @@ pub mod si_key {
     pub const PCI_REVISION_ID: u16 = 0x0003;
     pub const PCI_CONFIG_MIRROR_BASE: u16 = 0x0010;
     pub const PCI_CONFIG_MIRROR_SIZE: u16 = 0x0011;
+    pub const PCIE_ATOMICS_CPL_DEV_CAP_MASK: u16 = 0x0020;
+    pub const CHIPSET_L1SS_ENABLE: u16 = 0x0031;
+    pub const PCIE_POWER_CONTROL_VALUE: u16 = 0x0050;
     pub const HOST_ARCH: u16 = 0x0070;
     pub const HOST_OS_TYPE: u16 = 0x0071;
+    pub const PCIE_LINK_CAP: u16 = 0x0052;
     pub const HOST_PAGE_SIZE: u16 = 0x0078;
     pub const DEFAULT_TIMEOUT_US_VGPU: u16 = 0x00a0;
     pub const DEFAULT_TIMEOUT_US_GRAPHICS_MODE: u16 = 0x00a1;
@@ -83,12 +87,16 @@ pub mod si_key {
     pub const GPU_PHYS_INST_ADDR: u16 = 0x1012;
     pub const GPU_PHYS_IO_ADDR: u16 = 0x1013;
     pub const NV_DOMAIN_BUS_DEVICE_FUNC: u16 = 0x1020;
+    pub const PCIE_ATOMICS_OP_MASK: u16 = 0x1030;
     pub const CONSOLE_MEM_SIZE: u16 = 0x1031;
     pub const MAX_USER_VA: u16 = 0x1032;
+    pub const SYS_TIMER_OFFSET_NS: u16 = 0x1040;
     pub const KERNEL_DRIVER_NAME: u16 = 0x1100;
     pub const KERNEL_DRIVER_VERSION_STRING: u16 = 0x1101;
     pub const KERNEL_DRIVER_CHANGELIST: u16 = 0x1102;
     pub const UNSTABLE_INTERFACE_SUPPORT: u16 = 0x1110;
+    pub const REGKEY_NAME: u16 = 0x3070;
+    pub const REGKEY_VALUE_U32: u16 = 0x3071;
 }
 
 /// `NVGMC_SI_HOST_ARCH_*`.
@@ -275,13 +283,15 @@ pub struct SystemInfo<'a> {
     pub gpu_phys_fb_addr: u64,
     pub gpu_phys_inst_addr: u64,
     pub gpu_phys_io_addr: u64,
-    /// `domain << 16 | bus << 8 | device << 3 | function`, as `nvDomainBusDeviceFunc`.
+    /// `domain << 32 | bus << 8 | device`, as encoded by NVIDIA's Linux RM.
     pub domain_bus_device_func: u64,
     pub host_arch: u32,
     pub host_os_type: u32,
     /// `kbifGetPciConfigSpacePriMirror`; absent on Blackwell+ (`NV_ERR_NO_SUCH_DOMAIN`), which is
     /// why the closed driver still emits the keys with zeros.
     pub pci_config_mirror: Option<(u32, u32)>,
+    pub pcie: Option<PcieSystemInfo>,
+    pub sys_timer_offset_ns: Option<u64>,
     pub console_mem_size: u64,
     pub max_user_va: u64,
     pub host_page_size: u32,
@@ -295,6 +305,17 @@ pub struct SystemInfo<'a> {
     pub driver_name: &'a [u8],
     pub driver_version: &'a [u8],
     pub driver_changelist: u32,
+    pub registry_dwords: &'a [(&'a [u8], u32)],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PcieSystemInfo {
+    pub chipset_l1ss: u32,
+    pub power_control: u32,
+    pub device_control2: u32,
+    pub link_cap: u32,
+    pub atomics_op_mask: u64,
+    pub atomics_completer_mask: u32,
 }
 
 /// `_kgspEncodeSystemInfo`: emits the keys in the closed driver's order and returns the word count.
@@ -321,15 +342,27 @@ pub fn encode_system_info(si: &SystemInfo<'_>, out: &mut [u64]) -> usize {
         si_key::NV_DOMAIN_BUS_DEVICE_FUNC,
         &[si.domain_bus_device_func],
     );
-    kv.imm32(si_key::HOST_ARCH, si.host_arch);
-    kv.imm32(si_key::HOST_OS_TYPE, si.host_os_type);
+    kv.seq32(si_key::HOST_ARCH, &[si.host_arch]);
+    kv.seq32(si_key::HOST_OS_TYPE, &[si.host_os_type]);
     let (mirror_base, mirror_size) = si.pci_config_mirror.unwrap_or((0, 0));
     kv.seq32(si_key::PCI_CONFIG_MIRROR_BASE, &[mirror_base, mirror_size]);
+    if let Some(pcie) = si.pcie {
+        kv.seq32(si_key::CHIPSET_L1SS_ENABLE, &[pcie.chipset_l1ss]);
+        kv.seq32(
+            si_key::PCIE_POWER_CONTROL_VALUE,
+            &[pcie.power_control, pcie.device_control2, pcie.link_cap],
+        );
+        kv.seq64(si_key::PCIE_ATOMICS_OP_MASK, &[pcie.atomics_op_mask]);
+        kv.seq32(
+            si_key::PCIE_ATOMICS_CPL_DEV_CAP_MASK,
+            &[pcie.atomics_completer_mask],
+        );
+    }
     kv.seq64(
         si_key::CONSOLE_MEM_SIZE,
         &[si.console_mem_size, si.max_user_va],
     );
-    kv.imm32(si_key::HOST_PAGE_SIZE, si.host_page_size);
+    kv.seq32(si_key::HOST_PAGE_SIZE, &[si.host_page_size]);
     kv.seq32(
         si_key::DEFAULT_TIMEOUT_US_VGPU,
         &[
@@ -338,6 +371,9 @@ pub fn encode_system_info(si: &SystemInfo<'_>, out: &mut [u64]) -> usize {
             si.timeout_us_compute_mode,
         ],
     );
+    if let Some(offset) = si.sys_timer_offset_ns {
+        kv.seq64(si_key::SYS_TIMER_OFFSET_NS, &[offset]);
+    }
     kv.seq64(
         si_key::PCIE_FLAGS,
         &[
@@ -349,12 +385,16 @@ pub fn encode_system_info(si: &SystemInfo<'_>, out: &mut [u64]) -> usize {
     );
     kv.string8(si_key::KERNEL_DRIVER_NAME, si.driver_name);
     kv.string8(si_key::KERNEL_DRIVER_VERSION_STRING, si.driver_version);
-    kv.imm32(si_key::KERNEL_DRIVER_CHANGELIST, si.driver_changelist);
-    kv.imm32(
+    kv.seq32(si_key::KERNEL_DRIVER_CHANGELIST, &[si.driver_changelist]);
+    kv.seq32(
         si_key::UNSTABLE_INTERFACE_SUPPORT,
-        UNSTABLE_INTERFACE_RPC | UNSTABLE_INTERFACE_EVENTS,
+        &[UNSTABLE_INTERFACE_RPC | UNSTABLE_INTERFACE_EVENTS],
     );
 
+    for &(name, value) in si.registry_dwords {
+        kv.string8(si_key::REGKEY_NAME, name);
+        kv.seq32(si_key::REGKEY_VALUE_U32, &[value]);
+    }
     kv.len()
 }
 
@@ -397,6 +437,13 @@ pub fn write_message(
 /// `NVGMC_SC_*` static-info keys the GSP returns in the `GMCAPI_CMD_GSP_INIT` reply, read from
 /// `interface/gmcapi/gmcapi_gsp_config.h` (620.73.04).
 pub mod sc_key {
+    pub const FB_REGION_COUNT: u16 = 0x0010;
+    pub const FB_REGION_FLAGS: u16 = 0x0012;
+    pub const MISC_FEATURES: u16 = 0x1001;
+    pub const FB_REGION_BASE: u16 = 0x1011;
+    pub const FB_REGION_LIMIT: u16 = 0x1012;
+    pub const FB_REGION_RESERVED: u16 = 0x1013;
+    pub const GPU_GID_SHA1: u16 = 0x2002;
     pub const VBIOS_REVISION: u16 = 0x0052;
     pub const INTERNAL_CLIENT_HANDLE: u16 = 0x0ff0;
     pub const INTERNAL_DEVICE_HANDLE: u16 = 0x0ff1;
@@ -561,6 +608,9 @@ pub struct GspStaticInfo {
     pub internal_client: u32,
     pub internal_device: u32,
     pub internal_subdevice: u32,
+    pub client_heap: Option<(u64, u64)>,
+    pub split_vas: bool,
+    pub uuid: Option<[u8; 16]>,
     /// `key count` of the reply, i.e. how much of it was understood at all.
     pub entries: usize,
 }
@@ -569,10 +619,27 @@ pub struct GspStaticInfo {
 ///
 /// `name_out` receives `NVGMC_SC_GPU_NAME_STRING` (NUL-terminated on the wire); unknown keys are
 /// skipped, as the closed driver's handler does.
+#[inline(never)]
 pub fn decode_static_info(words: &[u64], name_out: &mut [u8]) -> Result<GspStaticInfo> {
+    #[derive(Clone, Copy)]
+    struct Region {
+        base: u64,
+        limit: u64,
+        reserved: u64,
+        flags: u32,
+        present: u8,
+    }
     let mut info = GspStaticInfo::default();
     let mut entries = 0usize;
-    decode(words, |key, _index, value| {
+    let mut region_count = 0;
+    let mut regions = [Region {
+        base: 0,
+        limit: 0,
+        reserved: 0,
+        flags: 0,
+        present: 0,
+    }; 16];
+    decode(words, |key, index, value| {
         entries += 1;
         // `SEQ32`/`SEQ64` name a starting key: value `i` belongs to `key + i`. That is how the boot request
         // encodes the PCI ids, the physical address block and the timeouts, and how the reply carries the
@@ -587,6 +654,53 @@ pub fn decode_static_info(words: &[u64], name_out: &mut [u8]) -> Result<GspStati
                 break;
             };
             match k {
+                sc_key::FB_REGION_COUNT => region_count = value.u32_at(i).unwrap_or(0) as usize,
+                sc_key::FB_REGION_BASE
+                | sc_key::FB_REGION_LIMIT
+                | sc_key::FB_REGION_RESERVED
+                | sc_key::FB_REGION_FLAGS => {
+                    if let Some(region) = regions.get_mut(index as usize) {
+                        let field = if k == sc_key::FB_REGION_FLAGS {
+                            value.u32_at(i).map(u64::from)
+                        } else {
+                            value.u64_at(i)
+                        };
+                        match (k, field) {
+                            (sc_key::FB_REGION_BASE, Some(v)) => {
+                                region.base = v;
+                                region.present |= 1;
+                            }
+                            (sc_key::FB_REGION_LIMIT, Some(v)) => {
+                                region.limit = v;
+                                region.present |= 2;
+                            }
+                            (sc_key::FB_REGION_RESERVED, Some(v)) => {
+                                region.reserved = v;
+                                region.present |= 4;
+                            }
+                            (sc_key::FB_REGION_FLAGS, Some(v)) => {
+                                region.flags = v as u32;
+                                region.present |= 8;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                sc_key::MISC_FEATURES => {
+                    info.split_vas = value.u64_at(i).unwrap_or(0) & (1 << 7) != 0
+                }
+                sc_key::GPU_GID_SHA1 => {
+                    if let NvkvValue::Array8 {
+                        words: [lo, hi],
+                        count: 16,
+                    } = value
+                    {
+                        let mut uuid = [0; 16];
+                        uuid[..8].copy_from_slice(&lo.to_le_bytes());
+                        uuid[8..].copy_from_slice(&hi.to_le_bytes());
+                        info.uuid = Some(uuid);
+                    }
+                }
                 sc_key::GPU_NAME_STRING => info.gpu_name_len = value.copy_bytes(name_out),
                 sc_key::FB_LENGTH => info.fb_length = value.u64_at(i).unwrap_or(0),
                 sc_key::BAR1_PDE_BASE => info.bar1_pde_base = value.u64_at(i).unwrap_or(0),
@@ -612,6 +726,24 @@ pub fn decode_static_info(words: &[u64], name_out: &mut [u8]) -> Result<GspStati
             }
         }
     })?;
+    if region_count > regions.len() {
+        return Err(Error::BadLayout);
+    }
+    let mut best = 0;
+    for region in &regions[..region_count] {
+        if region.present != 15
+            || region.flags & (1 << 2) != 0
+            || region.limit < region.base
+            || region.limit >= info.fb_length
+        {
+            continue;
+        }
+        let usable = (region.limit - region.base + 1).saturating_sub(region.reserved);
+        if usable > best {
+            best = usable;
+            info.client_heap = Some((region.base, region.limit - region.reserved));
+        }
+    }
     info.entries = entries;
     Ok(info)
 }
@@ -624,6 +756,45 @@ pub struct Received<'a> {
     /// `response.status` on a response, `request.max_response_size` on a request.
     pub union_field: u32,
     pub payload: &'a [u8],
+}
+
+/// GspLoadExecHsBinaryParams from rmgspseq.h. Source addresses refer to local
+/// framebuffer memory, and the Falcon BootROM authenticates the binary.
+#[derive(Clone, Copy)]
+pub struct HsBinary {
+    pub imem_phys: u64,
+    pub dmem_phys: u64,
+    pub imem_va: u32,
+    pub imem_pa: u32,
+    pub imem_len: u32,
+    pub dmem_va: u32,
+    pub dmem_pa: u32,
+    pub dmem_len: u32,
+    pub signature_dmem: u32,
+    pub engine_mask: u32,
+    pub ucode_id: u32,
+}
+
+impl HsBinary {
+    pub fn parse(payload: &[u8]) -> Result<Self> {
+        use super::ga10x_gsp::{rd32, rd64};
+        if payload.len() != 0x50 {
+            return Err(Error::BadLayout);
+        }
+        Ok(Self {
+            imem_phys: rd64(payload, 0)?,
+            dmem_phys: rd64(payload, 8)?,
+            imem_va: rd32(payload, 0x20)?,
+            imem_pa: rd32(payload, 0x24)?,
+            imem_len: rd32(payload, 0x28)?,
+            dmem_va: rd32(payload, 0x2c)?,
+            dmem_pa: rd32(payload, 0x30)?,
+            dmem_len: rd32(payload, 0x34)?,
+            signature_dmem: rd32(payload, 0x38)?,
+            engine_mask: rd32(payload, 0x3c)?,
+            ucode_id: rd32(payload, 0x40)?,
+        })
+    }
 }
 
 /// Parses a GMCAPI payload: header fields plus the payload slice, validating that
@@ -649,9 +820,101 @@ pub fn parse_message(bytes: &[u8]) -> Result<Received<'_>> {
     })
 }
 
+/// Writes the unencrypted R620 queue element for a GMCAPI command.
+/// Unlike an RM RPC, its payload starts directly with the GMCAPI header.
+pub fn frame_command(
+    element: &mut [u8],
+    sequence: u64,
+    command: u32,
+    max_response: u32,
+    words: &[u64],
+) -> Result<usize> {
+    use super::gsp_rpc::{
+        mctp_create_nvdm_header, mctp_create_transport_header, MCTP_MAGIC, MSG_ELEM_HDR_620_NO_ENC,
+        NVDM_TYPE_GMCAPI,
+    };
+    if element.len() < MSG_ELEM_HDR_620_NO_ENC {
+        return Err(Error::Truncated);
+    }
+    let (header, payload) = element.split_at_mut(MSG_ELEM_HDR_620_NO_ENC);
+    let bytes = write_message(payload, sequence, command, max_response, words)?;
+    let total = header.len() + bytes;
+    header[0..4].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
+    header[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+    header[8..12].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
+    header[12..16].copy_from_slice(&mctp_create_nvdm_header(NVDM_TYPE_GMCAPI).to_le_bytes());
+    header[16..20].copy_from_slice(&(bytes as u32).to_le_bytes());
+    header[20..24].copy_from_slice(&0u32.to_le_bytes());
+    Ok(total)
+}
+
+/// Returns the declared GMCAPI payload size after validating the queue envelope.
+/// `Ok(None)` identifies an ordinary RM RPC or event.
+pub fn element_payload_len(header: &[u8]) -> Result<Option<usize>> {
+    use super::ga10x_gsp::MAX_ELEMENT_BYTES;
+    use super::gsp_rpc::{
+        mctp_header_version, nvdm_header_type, nvdm_header_vendor_id, MCTP_MAGIC,
+        MCTP_MSG_HEADER_VENDOR_ID_NV, MSG_ELEM_HDR_620_NO_ENC, NVDM_TYPE_GMCAPI,
+    };
+    if header.len() < MSG_ELEM_HDR_620_NO_ENC {
+        return Err(Error::Truncated);
+    }
+    let word = |offset: usize| {
+        u32::from_le_bytes([
+            header[offset],
+            header[offset + 1],
+            header[offset + 2],
+            header[offset + 3],
+        ])
+    };
+    if nvdm_header_type(word(12)) != NVDM_TYPE_GMCAPI {
+        return Ok(None);
+    }
+    let total = word(4) as usize;
+    let payload = word(16) as usize;
+    if word(0) != MCTP_MAGIC
+        || mctp_header_version(word(8)) != 1
+        || nvdm_header_vendor_id(word(12)) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16
+        || payload < HEADER_BYTES
+        || total > MAX_ELEMENT_BYTES
+        || payload.checked_add(MSG_ELEM_HDR_620_NO_ENC) != Some(total)
+    {
+        return Err(Error::BadLayout);
+    }
+    Ok(Some(payload))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gsp_init_element_has_gmcapi_header_without_an_rm_rpc_header() {
+        use super::super::gsp_rpc::MSG_ELEM_HDR_620_NO_ENC;
+        let mut frame = [0; 128];
+        let len = frame_command(&mut frame, 3, CMD_GSP_INIT, 1024, &[42]).unwrap();
+        let payload_len = element_payload_len(&frame[..MSG_ELEM_HDR_620_NO_ENC]).unwrap();
+        assert_eq!(payload_len, Some(HEADER_BYTES + 8));
+        let message = parse_message(&frame[MSG_ELEM_HDR_620_NO_ENC..len]).unwrap();
+        assert_eq!(message.sequence, 3);
+        assert_eq!(message.command, CMD_GSP_INIT);
+        assert_eq!(message.payload, &42u64.to_le_bytes());
+        frame[4] -= 1;
+        assert!(element_payload_len(&frame).is_err());
+    }
+
+    #[test]
+    fn hs_event_payload_matches_rmgspseq() {
+        let mut payload = [0u8; 0x50];
+        payload[0..8].copy_from_slice(&0x5f6000000u64.to_le_bytes());
+        payload[0x2c..0x30].copy_from_slice(&u32::MAX.to_le_bytes());
+        payload[0x40..0x44].copy_from_slice(&0x11u32.to_le_bytes());
+        let params = HsBinary::parse(&payload).unwrap();
+        assert_eq!(params.imem_phys, 0x5f6000000);
+        assert_eq!(params.dmem_va, u32::MAX);
+        assert_eq!(params.ucode_id, 0x11);
+        assert!(HsBinary::parse(&payload[..0x44]).is_err());
+    }
 
     fn sample_si() -> SystemInfo<'static> {
         SystemInfo {
@@ -666,6 +929,8 @@ mod tests {
             host_arch: host_arch::X86_64,
             host_os_type: host_os_type::UNIX,
             pci_config_mirror: None,
+            pcie: None,
+            sys_timer_offset_ns: None,
             console_mem_size: 0x0010_0000,
             max_user_va: 0x7fff_ffff_f000,
             host_page_size: 4096,
@@ -679,6 +944,7 @@ mod tests {
             driver_name: b"NVRM",
             driver_version: b"620.73.04",
             driver_changelist: 0,
+            registry_dwords: &[],
         }
     }
 
@@ -769,7 +1035,7 @@ mod tests {
     fn system_info_keys_follow_the_closed_driver_order() {
         let mut words = [0u64; SYSTEM_INFO_MAX_WORDS];
         let n = encode_system_info(&sample_si(), &mut words);
-        assert_eq!(n, 33);
+        assert_eq!(n, 38);
         // PCI ids, then the four GPU physical addresses, then the domain/bus/device/function.
         assert_eq!(
             words[0],
@@ -784,13 +1050,18 @@ mod tests {
             instruction(NVKV_OPCODE_SEQ64, si_key::NV_DOMAIN_BUS_DEVICE_FUNC, 1)
         );
         // host arch, host os, then the (absent) PCI config mirror, still emitted as zeros.
-        assert_eq!(words[10], 0x0000_0001_0000_0070);
-        assert_eq!(words[12], 0x0000_0002_1000_0010);
+        assert_eq!(
+            words[10],
+            instruction(NVKV_OPCODE_SEQ32, si_key::HOST_ARCH, 1)
+        );
+        assert_eq!(words[11], u64::from(host_arch::X86_64));
+        assert_eq!(words[14], 0x0000_0002_1000_0010);
         // ... and the last word is the unstable-interface mask with both bits set.
         assert_eq!(
-            words[n - 1],
-            instruction(NVKV_OPCODE_IMM32, si_key::UNSTABLE_INTERFACE_SUPPORT, 3)
+            words[n - 2],
+            instruction(NVKV_OPCODE_SEQ32, si_key::UNSTABLE_INTERFACE_SUPPORT, 1)
         );
+        assert_eq!(words[n - 1], 3);
     }
 
     #[test]
@@ -880,6 +1151,31 @@ mod tests {
             (0x1, 0x2, 0x3)
         );
         assert_eq!((info.bar1_pde_base, info.bar2_pde_base), (0x1111, 0x2222));
+    }
+
+    #[test]
+    fn framebuffer_heap_excludes_protected_regions_and_reserved_tails() {
+        use sc_key::*;
+        let region = |index| instruction(NVKV_OPCODE_SEQ64, FB_REGION_BASE, 3) | (index << 16);
+        let words = [
+            instruction(NVKV_OPCODE_IMM32, FB_REGION_COUNT, 2),
+            instruction(NVKV_OPCODE_SEQ64, FB_LENGTH, 1),
+            0xa000,
+            region(0u64),
+            0x1000,
+            0x3fff,
+            0x1000,
+            instruction(NVKV_OPCODE_IMM32, FB_REGION_FLAGS, 0),
+            region(1u64),
+            0x4000,
+            0x9fff,
+            0,
+            instruction(NVKV_OPCODE_IMM32, FB_REGION_FLAGS, 1 << 2) | (1 << 16),
+        ];
+        assert_eq!(
+            decode_static_info(&words, &mut []).unwrap().client_heap,
+            Some((0x1000, 0x2fff)),
+        );
     }
 
     #[test]

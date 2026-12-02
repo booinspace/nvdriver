@@ -642,12 +642,16 @@ impl FbLayout {
     /// The WPR2 contents below FRTS for a bootloader of `boot_size` and a GSP-RM image of `elf_size` bytes
     /// (LibOS3 bare-metal heap: r570 `ga102` sizing, as nouveau).
     pub fn place_wpr2(&mut self, boot_size: u64, elf_size: u64) -> Result<()> {
-        let gb = self.fb_size.div_ceil(1 << 30);
-        let heap = ((22u64 << 20)
-            + (8u64 << 20)
-            + align_up((96u64 << 10) * gb, 1 << 20)
-            + align_up((48u64 << 10) * 2048, 1 << 20))
-        .max(88 << 20);
+        self.place_wpr2_abi(boot_size, elf_size, GspAbiVersion::R580)
+    }
+
+    pub fn place_wpr2_abi(
+        &mut self,
+        boot_size: u64,
+        elf_size: u64,
+        abi: GspAbiVersion,
+    ) -> Result<()> {
+        const MIB: u64 = 1 << 20;
         self.boot_size = boot_size;
         self.boot_addr = align_down(
             self.frts_addr
@@ -662,6 +666,22 @@ impl FbLayout {
                 .ok_or(Error::BadLayout)?,
             0x1_0000,
         );
+        let gb = self.fb_size.div_ceil(1 << 30);
+        let common = (8 + 96) * MIB + align_up((96u64 << 10) * gb, MIB);
+        self.nonwpr_size = MIB;
+        let heap = match abi {
+            GspAbiVersion::R580 => (common + 22 * MIB).max(88 * MIB),
+            GspAbiVersion::R620 => {
+                // GA10x bare metal. The 55 MiB reclaim area holds external microcode.
+                let requested = common + (7 + 55) * MIB;
+                let anterior = MIB + self.nonwpr_size;
+                let posterior = align_up(self.fb_size - self.elf_addr, MIB);
+                let available = (256 * MIB)
+                    .checked_sub(anterior + posterior)
+                    .ok_or(Error::BadLayout)?;
+                requested.max(37 * MIB).min(available)
+            }
+        };
         self.heap_addr = align_down(
             self.elf_addr.checked_sub(heap).ok_or(Error::BadLayout)?,
             0x10_0000,
@@ -672,7 +692,6 @@ impl FbLayout {
             0x10_0000,
         );
         self.wpr2_size = self.frts_addr + self.frts_size - self.wpr2_addr;
-        self.nonwpr_size = 0x10_0000;
         self.nonwpr_addr = self
             .wpr2_addr
             .checked_sub(self.nonwpr_size)
@@ -815,13 +834,18 @@ pub struct Queues {
     pub queue_bytes: u64,
     /// Elements (pages) per queue after the header page.
     pub count: u32,
+    pub status_count: u32,
 }
 
 pub const MSGQ_TX_HEADER_BYTES: u64 = 0x20;
 
 impl Queues {
     pub fn new(queue_bytes: u64) -> Self {
-        let pages = 2 * queue_bytes / GSP_PAGE;
+        Self::with_status_size(queue_bytes, queue_bytes)
+    }
+
+    pub fn with_status_size(queue_bytes: u64, status_bytes: u64) -> Self {
+        let pages = (queue_bytes + status_bytes) / GSP_PAGE;
         let ptes = pages + (pages * 8).div_ceil(GSP_PAGE);
         let ptes_bytes = align_up(ptes * 8, GSP_PAGE);
         Self {
@@ -831,11 +855,16 @@ impl Queues {
             msgq: ptes_bytes + queue_bytes,
             queue_bytes,
             count: ((queue_bytes - GSP_PAGE) / GSP_PAGE) as u32,
+            status_count: ((status_bytes - GSP_PAGE) / GSP_PAGE) as u32,
         }
     }
 
     pub const fn total_bytes(&self) -> u64 {
-        self.ptes_bytes + 2 * self.queue_bytes
+        self.msgq + self.status_bytes()
+    }
+
+    pub const fn status_bytes(&self) -> u64 {
+        (self.status_count as u64 + 1) * GSP_PAGE
     }
 
     /// The command queue's write pointer (ours).
@@ -868,14 +897,25 @@ impl Queues {
 
     /// Writes the PTE array and the command queue's `msgqTxHeader` into `shm` (the whole shared memory at `dma`).
     pub fn write_headers(&self, shm: &mut [u8], dma: u64) -> Result<()> {
+        self.write_headers_abi(shm, dma, GspAbiVersion::R580)
+    }
+
+    pub fn write_headers_abi(&self, shm: &mut [u8], dma: u64, abi: GspAbiVersion) -> Result<()> {
         for i in 0..self.ptes {
             wr64(shm, (i * 8) as usize, dma + i * GSP_PAGE)?;
         }
         let tx = self.cmdq as usize;
-        wr32(shm, tx, 0)?; // version
         wr32(shm, tx + 4, self.queue_bytes as u32)?; // size
         wr32(shm, tx + 8, GSP_PAGE as u32)?; // msgSize
         wr32(shm, tx + 12, self.count)?; // msgCount
+        if abi == GspAbiVersion::R620 {
+            wr32(shm, tx, 2)?; // msgqTxHeader version 2.0, msgq_priv.h
+            wr32(shm, tx + 16, GSP_PAGE as u32)?; // entryOff
+            wr32(shm, tx + 20, 0)?;
+            wr32(shm, tx + 24, 0)?;
+            return wr32(shm, tx + 28, 0);
+        }
+        wr32(shm, tx, 0)?; // version
         wr32(shm, tx + 16, 0)?; // writePtr
         wr32(shm, tx + 20, 1)?; // flags
         wr32(shm, tx + 24, MSGQ_TX_HEADER_BYTES as u32)?; // rxHdrOff
@@ -889,6 +929,36 @@ impl Queues {
         wr64(page, 0x10, self.cmdq)?;
         wr64(page, 0x18, self.msgq)?;
         wr8(page, 0x30, 1)
+    }
+
+    /// R620's GSP_ARGUMENTS_CACHED and embedded MESSAGE_QUEUE_INIT_ARGUMENTS.
+    pub fn write_rm_args_620(
+        &self,
+        page: &mut [u8],
+        dma: u64,
+        rm_state_monitor: u64,
+        ucode_radix3: u64,
+        ucode_bytes: u64,
+    ) -> Result<()> {
+        const ARG_BYTES: usize = 0xc8;
+        span(page, 0, ARG_BYTES)?;
+        zero(&mut page[..ARG_BYTES]);
+        wr32(page, 0, u32::from_le_bytes(*b"GSP "))?;
+        wr16(page, 4, ARG_BYTES as u16)?;
+        wr64(page, 8, 2)?; // GSP_ARGUMENTS_FLAG_STACK_IN_DMEM
+        wr64(page, 0x18, dma)?;
+        wr64(page, 0x20, self.cmdq)?;
+        wr64(page, 0x28, self.msgq)?;
+        wr32(page, 0x30, MSG_ELEM_HDR_620_NO_ENC as u32)?;
+        wr32(page, 0x34, GSP_PAGE as u32)?;
+        wr32(page, 0x38, MAX_ELEMENT_BYTES as u32)?;
+        wr32(page, 0x3c, 4)?; // queueHeaderAlign, log2(bytes)
+        wr32(page, 0x40, GSP_PAGE.trailing_zeros())?;
+        wr32(page, 0x44, self.ptes as u32)?;
+        wr64(page, 0x88, rm_state_monitor)?;
+        wr64(page, 0x90, GSP_PAGE)?;
+        wr64(page, 0x98, ucode_radix3)?;
+        wr64(page, 0xa0, ucode_bytes)
     }
 }
 
@@ -1086,6 +1156,7 @@ impl RpcReply {
 /// RPC function and event numbers (`rpc_global_enums.h`, 580.178.04).
 pub mod function {
     pub const FREE: u32 = 10;
+    pub const DUP_OBJECT: u32 = 21;
     pub const UNLOADING_GUEST_DRIVER: u32 = 47;
     pub const GET_GSP_STATIC_INFO: u32 = 65;
     pub const GSP_SET_SYSTEM_INFO: u32 = 72;
@@ -1378,6 +1449,47 @@ mod tests {
     use super::*;
     use std::vec;
     use std::vec::Vec;
+
+    #[test]
+    fn ga102_r620_wpr_accounts_for_external_ucodes_inside_prescrubbed_vram() {
+        let mut layout = fb_layout(24 * 1024, 0).unwrap();
+        layout
+            .place_wpr2_abi(0x6000, 0x1162000, GspAbiVersion::R620)
+            .unwrap();
+        assert_eq!(layout.heap_size, 169 << 20);
+        assert_eq!(layout.wpr2_addr - layout.nonwpr_addr, 1 << 20);
+        assert!(layout.fb_size - layout.nonwpr_addr <= 256 << 20);
+    }
+
+    #[test]
+    fn r620_queue_allocation_and_rmargs_match_the_firmware_layout() {
+        let queues = Queues::with_status_size(0x40000, 0x80000);
+        assert_eq!(queues.ptes, 193);
+        assert_eq!(queues.total_bytes(), 0xc1000);
+        assert_eq!((queues.count, queues.status_count), (63, 127));
+        let mut shared = vec![0; 0x2000];
+        queues
+            .write_headers_abi(&mut shared, 0x8000, GspAbiVersion::R620)
+            .unwrap();
+        let header = &shared[0x1000..0x1020];
+        assert_eq!(rd32(header, 0), Ok(2));
+        assert_eq!(rd32(header, 16), Ok(0x1000));
+        assert_eq!(&header[20..], &[0; 12]);
+        let mut args = [0; 0xc8];
+        queues
+            .write_rm_args_620(&mut args, 0x8000, 0x6000, 0x4000, 0x201000)
+            .unwrap();
+        assert_eq!(&args[..8], b"GSP \xc8\x00\x00\x00");
+        assert_eq!(rd64(&args, 0x18), Ok(0x8000));
+        assert_eq!(rd64(&args, 0x20), Ok(0x1000));
+        assert_eq!(rd64(&args, 0x28), Ok(0x41000));
+        assert_eq!(rd32(&args, 0x30), Ok(24));
+        assert_eq!(rd32(&args, 0x44), Ok(193));
+        assert_eq!(rd64(&args, 0x88), Ok(0x6000));
+        assert_eq!(rd64(&args, 0x90), Ok(GSP_PAGE));
+        assert_eq!(rd64(&args, 0x98), Ok(0x4000));
+        assert_eq!(rd64(&args, 0xa0), Ok(0x201000));
+    }
 
     #[test]
     fn booters_parse_as_on_the_rtx_3090() {
