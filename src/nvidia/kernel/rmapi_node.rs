@@ -1866,6 +1866,22 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             &mut []
         };
         #[cfg(not(nv_rs_edu_guest))]
+        if escape == 0x2b {
+            if let Some(status) =
+                (&mut *node).import_modeset_memory_fd(&KernelOs, &call.caller, top, params)
+            {
+                top[28..32].copy_from_slice(&status.0.to_le_bytes());
+                return;
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if escape == 0x2a {
+            if let Some(status) = modeset_surface_pages(&*node, &call.caller, top, params) {
+                top[28..32].copy_from_slice(&status.to_le_bytes());
+                return;
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         if crate::modeset_ffi::fifo_event_op(&*node, escape, top, params) {
             return;
         }
@@ -1877,7 +1893,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         };
         #[cfg(not(nv_rs_edu_guest))]
         if escape == 0x29 {
-            crate::gsp_route::modeset_context_free(&*node, top);
+            crate::gsp_route::modeset_context_free(&*node, call.caller.owner, top);
         }
         #[cfg(not(nv_rs_edu_guest))]
         if escape == 0x2a {
@@ -1959,6 +1975,47 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             }
         }
     }
+}
+
+/// Only NVKMS can receive the kernel page pointers used to build a DRM GEM object.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn modeset_surface_pages(node: &Node, caller: &Caller, top: &[u8], params: &mut [u8]) -> Option<u32> {
+    use nv_rs_core::gpu::ga10x_gsp::{rd32, rd64};
+    use nv_rs_core::rmapi::{ctrl_ext10, memory::Backing, status};
+    unsafe extern "C" {
+        fn nv_rs_rmapi_os_modeset_pages(token: u64, pages: *mut u64, count: *mut u32) -> u32;
+    }
+    let cmd = rd32(top, 8).ok()?;
+    let (page_list, count_offset) = match cmd {
+        ctrl_ext10::CMD_CLS_003E_0102 if params.len() == 4 => (ptr::null_mut(), 0),
+        ctrl_ext10::CMD_CLS_003E_0103 if params.len() == 16 => {
+            let address = rd64(params, 0).unwrap_or(0);
+            if address == 0 || !address.is_multiple_of(8) {
+                return Some(status::INVALID_ARGUMENT.0);
+            }
+            (address as *mut u64, 8)
+        }
+        _ => return None,
+    };
+    let client = rd32(top, 0).ok()?;
+    if node.server.client_owner(client) != Some(caller.owner) {
+        return Some(status::INVALID_CLIENT.0);
+    }
+    let Some(memory) = node.classes.memory.find(client, rd32(top, 4).ok()?) else {
+        return Some(status::INVALID_OBJECT_HANDLE.0);
+    };
+    let Backing::System { pages, .. } = memory.backing else {
+        return Some(status::NOT_SUPPORTED.0);
+    };
+    let mut count = rd32(params, count_offset).unwrap_or(0);
+    // SAFETY: execute_kernel_rmapi_op supplies the NVKMS kernel buffer. The RM object
+    // and its page references are live under the node mutex for the entire call.
+    let result = unsafe { nv_rs_rmapi_os_modeset_pages(pages, page_list, &mut count) };
+    if result == 0 {
+        params[count_offset..count_offset + 4].copy_from_slice(&count.to_le_bytes());
+    }
+    Some(result)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

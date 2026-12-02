@@ -1996,6 +1996,48 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         Ok(obj_type)
     }
 
+    /// NVKMS recognizes the stock RM character devices by major number. A Rust RM
+    /// control fd is a miscdevice, so NVKMS can submit it as an external OS descriptor.
+    /// Resolve the fd through the existing RM export table before going down that path.
+    pub fn import_modeset_memory_fd(
+        &mut self,
+        os: &dyn OsMemory,
+        caller: &Caller,
+        top: &[u8],
+        params: &[u8],
+    ) -> Option<NvStatus> {
+        if !caller.admin
+            || caller.pid != 0
+            || top.len() < 32
+            || word(top, 12) != memory::CLASS_OS_DESCRIPTOR
+            || params.len() < 40
+            || word(params, 32) != 4 // NVOS32_DESCRIPTOR_TYPE_OS_FILE_HANDLE
+        {
+            return None;
+        }
+        let fd = i32::try_from(quad(params, 16)).ok()?;
+        let owner = os.ctl_fd_owner(fd)?;
+        let client = word(top, 0);
+        let parent = word(top, 4);
+        let mut handle = word(top, 8);
+        let Some(device) = self.classes.find(client, parent).filter(|entry| entry.kind == Kind::Device) else {
+            return Some(status::INVALID_OBJECT_PARENT);
+        };
+        let Some(mem) = self.exports.find_slot(owner, 0)
+            .and_then(|slot| self.exports.slots[slot])
+            .and_then(|export| export.mem)
+        else {
+            return Some(status::INVALID_PARAMETER);
+        };
+        if mem.gpu != device.gpu_id || quad(params, 24) >= mem.size || handle == 0 {
+            return Some(status::INVALID_PARAMETER);
+        }
+        Some(match self.import_slot(caller, owner, 0, client, parent, &mut handle) {
+            Ok(_) => status::OK,
+            Err(error) => error,
+        })
+    }
+
     /// `NV0000_CTRL_CMD_OS_UNIX_*_FD` controls (`0x3d05`, `0x3d06`, `0x3d08`, `0x3d0a`, `0x3d0b`, `0x3d0c`).
     #[inline(never)]
     fn handle_os_unix_fd_control(

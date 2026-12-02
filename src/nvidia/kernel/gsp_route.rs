@@ -638,11 +638,16 @@ pub(crate) fn modeset_display_ctxdma(node: &Node, top: &[u8], params: &[u8]) -> 
 }
 
 /// The NVKMS ContextDma owns its bindings even if it is freed before the channel.
-pub(crate) fn modeset_context_free(node: &Node, top: &[u8]) {
+pub(crate) fn modeset_context_free(node: &Node, owner: u64, top: &[u8]) {
     use nv_rs_core::rmapi::gpu::Kind;
-    let (client, parent, context) = (rd(top, 0), rd(top, 4), rd(top, 8));
+    let (client, context) = (rd(top, 0), rd(top, 8));
+    if node.server.client_owner(client) != Some(owner) {
+        return;
+    }
     if let Some(entry) = node.classes.find(client, context) {
-        if entry.parent == parent && matches!(entry.kind, Kind::ContextDma { .. }) {
+        // NVOS00's parent field is ignored by RM. Use the live resource to
+        // release its display bindings before its handle can be reused.
+        if matches!(entry.kind, Kind::ContextDma { .. }) {
             if let Some(g) = ga10x::get(entry.gpu_id) {
                 g.display.unbind(&g.mem, client, None, Some(context));
             }

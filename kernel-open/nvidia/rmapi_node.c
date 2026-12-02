@@ -530,6 +530,7 @@ u32 nv_rs_rmapi_os_map_video(u64 offset, u64 length, s32 descriptor, u64 *addres
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
+u32 nv_rs_rmapi_os_modeset_pages(u64 token, u64 *pages, u32 *count);
 void nv_rs_rmapi_os_flush_gpu_cache(void);
 
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
@@ -645,6 +646,29 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
 static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
 {
     return nv_rs_alloc_reg_find(token);
+}
+
+/* The RM object keeps the page references live until NVKMS frees it. */
+u32 nv_rs_rmapi_os_modeset_pages(u64 token, u64 *pages, u32 *count)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u32 rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    u32 i;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (alloc && alloc->count <= U32_MAX) {
+        if (!pages) {
+            *count = alloc->count;
+        } else {
+            *count = min_t(u64, *count, alloc->count);
+            for (i = 0; i < *count; i++)
+                pages[i] = (unsigned long)alloc->pages[i];
+        }
+        rc = 0;
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
 }
 
 static void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *alloc)
