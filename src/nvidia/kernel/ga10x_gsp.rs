@@ -1597,9 +1597,9 @@ impl Ga10xGsp {
                   bytes as u64, u64::from(fw::rd32(payload, 48).unwrap_or(0)),
                   u64::from(fw::rd32(payload, 52).unwrap_or(0)),
                   u64::from(fw::rd32(payload, 56).unwrap_or(0)));
-        let gr_ctxsw = matches!(fw::rd32(payload, 16), Ok(44));
-        if gr_ctxsw {
-            self.note(b"GR context switch fault (scope, MMU type, channel info)\0",
+        let mmu_fault = matches!(fw::rd32(payload, 16), Ok(31 | 44));
+        if mmu_fault {
+            self.note(b"MMU fault (scope, MMU type, channel info)\0",
                       u64::from(fw::rd32(payload, 20).unwrap_or(0)),
                       u64::from(fw::rd32(payload, 36).unwrap_or(0)),
                       u64::from(fw::rd32(payload, 44).unwrap_or(0)), 0);
@@ -1609,7 +1609,7 @@ impl Ga10xGsp {
             let kind = fw::rd16(record, 48).unwrap_or(0);
             self.note(b"PBDMA journal record (type, flags, entries)\0", u64::from(kind),
                       u64::from(fw::rd32(record, 52).unwrap_or(0)), count as u64, 0);
-            if kind != 1 && !(gr_ctxsw && matches!(kind, 3 | 4)) {
+            if kind != 1 && !(mmu_fault && matches!(kind, 3 | 4)) {
                 continue;
             }
             for i in 0..count {
@@ -1617,7 +1617,7 @@ impl Ga10xGsp {
                 let offset = fw::rd32(record, at).unwrap_or(0);
                 let pbdma = (0x40000..0x41000).contains(&offset)
                     && matches!(offset & 0x7ff, 0x14 | 0x48 | 0x68 | 0x84 | 0x88 | 0x8c | 0x90 | 0x108 | 0x110 | 0x114);
-                let gr = gr_ctxsw && (matches!(kind, 3 | 4)
+                let gr = mmu_fault && (matches!(kind, 3 | 4)
                     || (0x400000..0x420000).contains(&offset));
                 if !pbdma && !gr {
                     continue;
@@ -1674,7 +1674,7 @@ impl Ga10xGsp {
                         r(16),
                         r(32) << 32 | r(28),
                     );
-                    if matches!(r(16), 32 | 44 | 45) {
+                    if matches!(r(16), 31 | 32 | 44 | 45) {
                         self.trace_rc_journal(p);
                     }
                 }

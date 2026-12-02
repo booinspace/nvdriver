@@ -776,7 +776,11 @@ fn map_client_dma(
     let big = page == 0x10000;
     let fixed = flags & 0x8000 != 0;
     let snoop = flags & 0x10 != 0; // NVOS46_FLAGS_CACHE_SNOOP_ENABLE
-    if flags & !0x8338 != 0 || rd(top, 36) != 0
+    let cache_policy = (flags >> 17) & 3; // NVOS46_FLAGS_GPU_CACHEABLE
+    // FORCE_COMPRESSED_MAP only changes the kind of a compressed physical
+    // allocation. Host-managed VRAM allocations have no compression tags.
+    let force_compressed_map = 1 << 30;
+    if flags & !(0x68338 | force_compressed_map) != 0 || rd(top, 36) != 0 || cache_policy == 3
         || (snoop && !matches!(backing, Backing::System { .. }))
     {
         return status::NOT_SUPPORTED;
@@ -823,6 +827,14 @@ fn map_client_dma(
     let Some(slot) = objs::dma_mapping_slot(g) else {
         return status::NO_MEMORY;
     };
+    let volatile = match cache_policy {
+        1 => false,
+        2 => true,
+        _ => match backing {
+            Backing::System { gpu_cacheable, .. } => !gpu_cacheable,
+            _ => false,
+        },
+    };
     let mut mapped = 0;
     while mapped < span {
         let (pa, system, kind) = match backing {
@@ -836,9 +848,16 @@ fn map_client_dma(
             Backing::Video { offset: base, pte_kind, .. } => (base + offset + mapped, false, pte_kind),
             _ => return status::NOT_SUPPORTED,
         };
-        let kind = if kind_from_va { virtual_kind.unwrap_or(0) } else { kind };
+        let kind = ga10x_pte_kind(if kind_from_va { virtual_kind.unwrap_or(0) } else { kind });
+        if mapped == 0 && (kind != 0 || cache_policy != 0) {
+            trace(b"DMA page format (VA lo, VA hi, page, PTE kind)\0",
+                va as u32, (va >> 32) as u32, page as u32, u32::from(kind));
+        }
+        let aperture = if system { 2 } else { 0 };
+        let pte = (pa >> 4) | 1 | (aperture << 1) | (u64::from(volatile) << 3)
+            | (u64::from(kind) << 56);
         if pa & (page - 1) != 0
-            || g.mem.map_client_page(root, va + mapped, pa, system, kind, big).is_err()
+            || g.mem.map_client_page(root, va + mapped, pte, big).is_err()
         {
             break;
         }
@@ -2008,12 +2027,16 @@ pub(crate) fn ga10x_kind(gpu: u32, pte: u64) -> u64 {
     if pte & 1 == 0 || !ga10x_gpu(gpu) {
         return pte;
     }
-    let kind = match (pte >> 56) & 0xff {
+    let kind = ga10x_pte_kind((pte >> 56) as u8);
+    (pte & !(0xffu64 << 56)) | (u64::from(kind) << 56)
+}
+
+fn ga10x_pte_kind(kind: u8) -> u8 {
+    match kind {
         0xfe => 0x06,
         0xca => 0x0f,
-        k => k,
-    };
-    (pte & !(0xffu64 << 56)) | (kind << 56)
+        kind => kind,
+    }
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.

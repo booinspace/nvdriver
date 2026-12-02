@@ -457,10 +457,8 @@ impl Ga10xMem {
     /// Install a userspace mapping only into an unused PTE.
     #[inline(never)]
     pub fn map_client_page(
-        &mut self, root: u64, va: u64, pa: u64, system: bool, kind: u8, big: bool,
+        &mut self, root: u64, va: u64, pte: u64, big: bool,
     ) -> Result<(), i32> {
-        let bits = if system { (2 << 1) | (1 << 3) } else { 0 };
-        let pte = (pa >> 4) | 1 | bits | (u64::from(kind) << 56);
         self.write_pte(root, va, pte, true, big)
     }
 
