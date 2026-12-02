@@ -16,6 +16,7 @@
 #include <linux/kref.h>
 #include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
+#include <linux/vgaarb.h>
 #endif
 #include "pci_adapter.h"
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
@@ -121,6 +122,24 @@ void nv_rs_pci_power_put(struct nv_rs_pci *p)
     /* A synchronous operation must not invoke an idle callback while it holds
      * the GPU operation mutex. The lifecycle owner controls idle scheduling. */
     pm_runtime_put_noidle(&p->pdev->dev);
+}
+
+int nv_rs_pci_power_hold_active(struct nv_rs_pci *p)
+{
+    int error = 0;
+
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || READ_ONCE(p->pdev->current_state) != PCI_D0)
+        error = -ENODEV;
+    else
+        pm_runtime_get_noresume(&p->pdev->dev);
+    mutex_unlock(&p->access);
+    return error;
+}
+
+bool nv_rs_pci_is_console_gpu(struct nv_rs_pci *p)
+{
+    return p && p->pdev == vga_default_device();
 }
 #endif
 

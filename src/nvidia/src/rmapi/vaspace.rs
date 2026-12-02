@@ -54,6 +54,16 @@ pub const FLAG_VA_INTERNAL_LIMIT: u32 = 0x80;
 pub const FLAG_ALLOW_ZERO_ADDRESS: u32 = 0x100;
 pub const FLAG_NVLINK_ATS_TEST: u32 = 0x4000;
 
+/// GSP-RM owns this portion of an ordinary client-managed address space.
+pub const GSP_SERVER_VA_START: u64 = 0x1_0000_0000;
+pub const GSP_SERVER_VA_BYTES: u64 = 0x2000_0000;
+/// First address outside the shared, host-owned context buffer area.
+pub const GSP_GR_GROUP_VA_START: u64 = 0x1_2400_0000;
+pub const GSP_GR_GROUP_VA_BYTES: u64 = 0x40_0000;
+pub const GSP_GR_GROUPS: usize = 128;
+pub const GSP_GR_VA_END: u64 =
+    GSP_GR_GROUP_VA_START + GSP_GR_GROUP_VA_BYTES * GSP_GR_GROUPS as u64;
+
 /// Last address of the 49-bit space of the version 2 format.
 pub const VA_LIMIT_MAX: u64 = (1 << 49) - 1;
 /// `gvaspaceGetReservedVaspaceBase`: where a space starts when the caller names no base.

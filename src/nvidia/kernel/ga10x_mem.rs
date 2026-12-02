@@ -39,8 +39,9 @@ pub(crate) const INTERNAL_BYTES: u64 = 512 << 20;
 const INTERNAL_PAGES: usize = (INTERNAL_BYTES >> 12) as usize;
 
 /// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START` / `_SIZE`: GSP-RM's range in a kernel-managed VA space.
-pub(crate) const SPLIT_VAS_START: u64 = 0x1_0000_0000;
-pub(crate) const SPLIT_VAS_SIZE: u64 = 0x2000_0000;
+pub(crate) use nv_rs_core::rmapi::vaspace::{
+    GSP_SERVER_VA_BYTES as SPLIT_VAS_SIZE, GSP_SERVER_VA_START as SPLIT_VAS_START,
+};
 
 /// MMU v2 PDE to video memory: address 53:8 = pa >> 12 (pa >> 4), aperture 2:1 = 1.
 pub(crate) const fn pde_vid(pa: u64) -> u64 {
@@ -443,6 +444,28 @@ impl Ga10xMem {
     /// bytes), PT (512 x 8 B, 20:12). `sys`: coherent system memory.
     #[inline(never)]
     pub fn map4k(&mut self, root: u64, va: u64, pa: u64, sys: bool) -> Result<(), i32> {
+        let bits = if sys { (2 << 1) | (1 << 3) } else { 0 };
+        self.write_pte(root, va, (pa >> 4) | 1 | bits, false, false)
+    }
+
+    /// MAIN and PM graphics context state uses a privileged video-memory PTE
+    /// (MEMDESC_FLAGS_GPU_PRIVILEGED, NV_MMU_VER2_PTE_PRIVILEGE).
+    pub fn map_gr_state(&mut self, root: u64, va: u64, pa: u64) -> Result<(), i32> {
+        self.write_pte(root, va, pte_vid(pa) | (1 << 5), false, false)
+    }
+
+    /// Install a userspace mapping only into an unused PTE.
+    #[inline(never)]
+    pub fn map_client_page(
+        &mut self, root: u64, va: u64, pa: u64, system: bool, kind: u8, big: bool,
+    ) -> Result<(), i32> {
+        let bits = if system { (2 << 1) | (1 << 3) } else { 0 };
+        let pte = (pa >> 4) | 1 | bits | (u64::from(kind) << 56);
+        self.write_pte(root, va, pte, true, big)
+    }
+
+    #[inline(never)]
+    fn write_pte(&mut self, root: u64, va: u64, pte: u64, vacant: bool, big: bool) -> Result<(), i32> {
         let pd2 = self.pde_child(root, ((va >> 47) & 3) * 8).ok_or(ENOMEM)?;
         let pd1 = self
             .pde_child(pd2, ((va >> 38) & 0x1ff) * 8)
@@ -450,13 +473,44 @@ impl Ga10xMem {
         let pd0 = self
             .pde_child(pd1, ((va >> 29) & 0x1ff) * 8)
             .ok_or(ENOMEM)?;
-        let pt = self
-            .pde_child(pd0, ((va >> 21) & 0xff) * 16 + 8)
-            .ok_or(ENOMEM)?;
-        // PTE: valid, aperture 0 video / 2 coherent system (+ VOL), address 53:8, kind 0
-        let pte = (pa >> 4) | 1 | if sys { (2 << 1) | (1 << 3) } else { 0 };
-        self.wr64(pt + ((va >> 12) & 0x1ff) * 8, pte);
+        let directory_entry = ((va >> 21) & 0xff) * 16;
+        if self.rd64(pd0 + directory_entry) & 1 != 0 {
+            return Err(EINVAL); // This PDE already holds a 2 MiB leaf.
+        }
+        let pt = self.pde_child(pd0, directory_entry + pde_half(big)).ok_or(ENOMEM)?;
+        let address = pt + pte_offset(va, big);
+        if vacant && self.rd64(address) != 0 {
+            return Err(EINVAL);
+        }
+        self.wr64(address, pte);
         Ok(())
+    }
+
+    /// Clear one 4 KiB mapping without allocating intermediate tables.
+    pub fn unmap4k(&self, root: u64, va: u64) {
+        self.unmap_client_page(root, va, false);
+    }
+
+    pub fn unmap_client_page(&self, root: u64, va: u64, big: bool) {
+        let mut table = root;
+        for off in [
+            ((va >> 47) & 3) * 8,
+            ((va >> 38) & 0x1ff) * 8,
+            ((va >> 29) & 0x1ff) * 8,
+            ((va >> 21) & 0xff) * 16 + pde_half(big),
+        ] {
+            if table < self.int_floor || table >= self.int_top {
+                return;
+            }
+            let pde = self.rd64(table + off);
+            if pde & 7 != 2 {
+                return;
+            }
+            table = ((pde >> 8) & ((1 << 46) - 1)) << 12;
+        }
+        if table >= self.int_floor && table < self.int_top {
+            self.wr64(table + pte_offset(va, big), 0);
+        }
     }
 
     /// `GspStaticConfigInfo.engineCaps` by `NV2080_ENGINE_TYPE` (on an RTX 3090: GR0 1, COPY0..4 9..0xd, NVDEC0
@@ -468,6 +522,17 @@ impl Ga10xMem {
         }
         self.info.engine_caps[(t / 32) as usize] & (1 << (t % 32)) != 0
     }
+}
+
+// MMU v2 uses the lower half of the dual PDE for 64 KiB leaves and
+// the upper half for 4 KiB leaves. Both cover the same 2 MiB VA span.
+const fn pde_half(big: bool) -> u64 {
+    if big { 0 } else { 8 }
+}
+
+const fn pte_offset(va: u64, big: bool) -> u64 {
+    let shift = if big { 16 } else { 12 };
+    ((va & 0x1f_ffff) >> shift) * 8
 }
 
 /// A heap buffer for one GSP-RM parameter block (kept off the stack).

@@ -70,13 +70,27 @@ static void bridge_op(nvidia_modeset_stack_ptr sp, void *ops_cmd)
 				p[0], p[1], p[2], p[3],
 				(p[3] == NV_RM_DISP_CLASS_COMMON || (p[3] & 0x00f0U) == 0x0070U)
 					? " [DISP]" : "",
-				p[6]);
+				p[7]);
 			break;
 		case NV_RM_KERNEL_OP_CONTROL:
 			pr_info("nvidia_rs_modeset_bridge: op(CTRL hClient=0x%x hObj=0x%x cmd=0x%x%s sz=%u) -> status=0x%x\n",
 				p[0], p[1], p[2],
 				(p[2] >> 16) == NV_RM_DISP_CLASS_COMMON ? " [NV0073]" : "",
 				p[6], p[7]);
+			if (p[2] == 0x20800301 && p[6] == 20) {
+				const u32 *notification = (const u32 *)*(const u64 *)&p[4];
+
+				if (notification)
+					pr_info("nvidia_rs_modeset_bridge: event index=%u action=%u\n",
+						notification[0], notification[1]);
+			}
+			if (p[2] == 0x731369 && p[6] >= 8) {
+				const u32 *caps = (const u32 *)*(const u64 *)&p[4];
+
+				if (caps)
+					pr_info("nvidia_rs_modeset_bridge: DP caps subdevice=%u sor=0x%x\n",
+						caps[0], caps[1]);
+			}
 			break;
 		case NV_RM_KERNEL_OP_FREE:
 			pr_info("nvidia_rs_modeset_bridge: op(FREE hRoot=0x%x hObj=0x%x) -> status=0x%x\n",
@@ -158,6 +172,6 @@ static void __exit nv_rs_modeset_bridge_exit(void)
 module_init(nv_rs_modeset_bridge_init);
 module_exit(nv_rs_modeset_bridge_exit);
 
-MODULE_LICENSE("MIT");
+MODULE_LICENSE("Dual MIT/GPL");
 MODULE_VERSION("580.178.04");
 MODULE_DESCRIPTION("Clean-room Rust nvidia_rs RM<->Modeset symbol bridge for stock nvidia-modeset.ko");

@@ -265,7 +265,7 @@ pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
 }
 
 /// The nested user buffers of a control: `len` bytes to copy in from `input` before the
-/// request runs and to copy out to `output` after it.
+/// request runs and to copy out to `output` after it. A zero input marks an output-only buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Nested {
     pub input: u64,
@@ -484,6 +484,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return None;
         }
         let cmd = word(top, 8);
+        if let (Some((_, bytes, _)), 16) =
+            (crate::rmapi::ctrl_ext3::device_caps_inline(cmd), params.len())
+        {
+            let output = quad(params, 8);
+            return (word(params, 0) as usize == bytes && output != 0).then_some(Nested {
+                input: 0,
+                output,
+                len: bytes,
+            });
+        }
         if cmd == channel::CMD_CHANNEL_LIST && params.len() == 24 {
             let count = word(params, 0);
             return (count != 0 && count <= CHANNEL_LIST_MAX).then(|| Nested {
@@ -492,10 +502,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 4 * count as usize,
             });
         }
-        if cmd == crate::rmapi::gpu::CMD_GR_INFO && params.len() == 32 {
-            let count = word(params, 0);
+        if cmd == 0x2080_0123 && params.len() == 16 {
+            let count = word(params, 0).min(84);
+            let output = quad(params, 8);
+            return (count != 0 && output != 0).then_some(Nested {
+                input: 0,
+                output,
+                len: count as usize * 4,
+            });
+        }
+        if matches!(
+            (cmd, params.len()),
+            (0x0080_1104, 16) | (crate::rmapi::gpu::CMD_GR_INFO, 32)
+        ) {
+            let count = word(params, 0).min(63);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x3a && list_ptr != 0).then(|| Nested {
+            return (count != 0 && list_ptr != 0).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
@@ -504,7 +526,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_BUS_INFO && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x33 && list_ptr != 0).then(|| Nested {
+            return (count != 0 && count <= 0x34 && list_ptr != 0).then(|| Nested {
+                input: list_ptr,
+                output: list_ptr,
+                len: 8 * count as usize,
+            });
+        }
+        if cmd == 0x2080_1301 && params.len() == 16 {
+            let count = word(params, 0);
+            let list_ptr = quad(params, 8);
+            return (count != 0 && count <= 128 && list_ptr != 0).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
@@ -603,6 +634,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.parent = obj.parent;
         if self.classes.insert_entry(dup_entry).is_err() {
             return status::INSUFFICIENT_RESOURCES;
+        }
+        if src_entry.kind == Kind::VaSpace {
+            if let Err(st) = self.classes.duplicate_space(src_entry, dup_entry) {
+                return st;
+            }
+        }
+        if src_entry.kind == Kind::SemaphoreSurface {
+            let Some(semaphore) = self.classes.semaphore_memory(src_client, src_handle, false) else {
+                return status::INVALID_STATE;
+            };
+            let submitted = self.classes.semaphore_memory(src_client, src_handle, true);
+            if let Err(st) = self.classes.insert_semaphore_surface(dst_client, dst_handle, semaphore, submitted) {
+                return st;
+            }
         }
         status::OK
     }
@@ -736,6 +781,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     memory: handle,
                     address,
                     video: false,
+                    kernel_video: false,
                 });
                 status::OK
             }
@@ -753,6 +799,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     memory: handle,
                     address,
                     video: true,
+                    kernel_video: false,
                 });
                 status::OK
             }
@@ -761,6 +808,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 write_only,
                 ..
             } => {
+                if !caller.admin && self.server.object(client, handle)
+                    .is_some_and(|resource| resource.class == memory::CLASS_REGISTER_MEMORY)
+                {
+                    return NvStatus(0x5f); // NV_ERR_PROTECTION_FAULT
+                }
                 let address = match os.map_register(
                     object.gpu,
                     base + offset,
@@ -780,6 +832,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     memory: handle,
                     address,
                     video: false,
+                    kernel_video: false,
                 });
                 status::OK
             }
@@ -797,6 +850,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(mapping) = self.classes.memory.take_mapping(client, handle, address) else {
             return status::OBJECT_NOT_FOUND;
         };
+        if mapping.kernel_video {
+            os.unmap_kernel_video(mapping.address);
+            return status::OK;
+        }
         match self
             .classes
             .memory
@@ -912,6 +969,76 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    /// Translate NVOS32 AllocSize into the same memory constructor used by RM_ALLOC.
+    #[inline(never)]
+    fn alloc_heap_size(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        caller: &Caller,
+        top: &mut [u8],
+    ) -> NvStatus {
+        const HANDLE_PROVIDED: u32 = 0x4000;
+        let flags = word(top, 0x34);
+        let attr = word(top, 0x38);
+        let class = if flags & memory::FLAG_VIRTUAL != 0 {
+            memory::CLASS_VIRTUAL
+        } else {
+            match (attr >> 25) & 3 {
+                0 => memory::CLASS_VIDEO,
+                1 => memory::CLASS_SYSTEM,
+                _ => return status::NOT_SUPPORTED,
+            }
+        };
+        let mut request = Alloc {
+            root: word(top, 0),
+            parent: word(top, 4),
+            new: if flags & HANDLE_PROVIDED != 0 {
+                word(top, 0x2c)
+            } else {
+                0
+            },
+            class,
+            flags: 0,
+        };
+        if flags & HANDLE_PROVIDED != 0 && request.new == 0 {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        let mut params = [0u8; memory::PARAMS];
+        set_word(&mut params, 0, word(top, 0x28));
+        set_word(&mut params, 4, word(top, 0x30));
+        set_word(&mut params, 8, flags & !HANDLE_PROVIDED);
+        params[12..20].copy_from_slice(&top[0x4c..0x54]); // width, height
+        set_word(&mut params, 24, attr);
+        set_word(&mut params, 28, word(top, 0x90));
+        params[32..44].copy_from_slice(&top[0x3c..0x48]);
+        if flags & memory::FLAG_USE_BEGIN_END != 0 {
+            params[48..64].copy_from_slice(&top[0x80..0x90]);
+        }
+        params[64..88].copy_from_slice(&top[0x58..0x70]);
+        set_word(&mut params, 104, word(top, 0x94));
+        set_word(&mut params, 108, word(top, 0xc));
+        set_word(&mut params, 120, word(top, 0x98));
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        let result = self
+            .server
+            .alloc(caller, &mut request, true, &mut params, &mut bound);
+        if result == status::OK {
+            set_word(top, 0x2c, request.new);
+            top[0x58..0x80].copy_from_slice(&params[64..104]);
+            set_word(top, 0x38, word(&params, 24));
+            top[0x3c..0x48].copy_from_slice(&params[32..44]);
+            set_word(top, 0x90, word(&params, 28));
+        }
+        result
+    }
+
     /// `NV_ESC_RM_ALLOC_MEMORY` (`_nv000636rm` -> `_nv000736rm` -> `_nv015905rm` +
     /// `_nv054155rm`, NVOS02_PARAMETERS_WITH_FD, 56 bytes) for `0x3e` (system) or `0x40`
     /// (video) memory: converts NVOS02 into `NV_MEMORY_ALLOCATION_PARAMS`, allocates, and
@@ -932,6 +1059,42 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             word(top, 12),
             word(top, 16),
         );
+        if class == memory::CLASS_REGISTER_MEMORY || (class == memory::CLASS_VIDEO && flags == 0x0001_0000) {
+            // NVOS02 ALLOC_NONE obtains a handle without a CPU map.
+            if (flags >> 16) & 3 != 1 {
+                return status::INVALID_FLAGS;
+            }
+            let mut params = [0u8; 24];
+            let (class, limit, params) = if class == memory::CLASS_VIDEO {
+                let Some(device) = self.classes.find(root, parent)
+                    .filter(|entry| entry.kind == Kind::Device) else {
+                    return status::INVALID_OBJECT_PARENT;
+                };
+                let Some(bytes) = self.gpus.facts_mut(device.gpu_id)
+                    .map(|gpu| gpu.fb_bytes).filter(|bytes| *bytes != 0) else {
+                    return status::NOT_SUPPORTED;
+                };
+                // Compatibility handle for the framebuffer-size query, as
+                // in the vendor's non-privileged NV01_MEMORY_LOCAL_USER path.
+                set_word(&mut params, 16, u32::MAX); // SYSMEM_DYNAMIC_HVASPACE
+                (0x70, bytes - 1, params.as_mut_slice())
+            } else {
+                (class, u64::from(u32::MAX), &mut params[..0])
+            };
+            let mut request = Alloc { root, parent, new, class, flags: 0 };
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                os,
+                engine,
+                nested: &mut [],
+            };
+            let result = self.server.alloc(caller, &mut request, !params.is_empty(), params, &mut bound);
+            if result == status::OK {
+                top[32..40].copy_from_slice(&limit.to_le_bytes());
+            }
+            return result;
+        }
         if (flags & 0xf00) != 0 || ((flags >> 16) & 3) == 1 {
             return status::INVALID_FLAGS;
         }
@@ -1049,8 +1212,65 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             memory: new,
             address,
             video: false,
+            kernel_video: false,
         });
         status::OK
+    }
+
+    /// NVOS39 uses the backing memory's parent for the ContextDma.
+    #[inline(never)]
+    fn alloc_legacy_context_dma(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        caller: &Caller,
+        top: &mut [u8],
+    ) -> NvStatus {
+        let (root, memory) = (word(top, 0), word(top, 24));
+        if self.server.client_owner(root) != Some(caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        let Some(backing) = self.server.object(root, memory) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let offset = quad(top, 32);
+        let limit = quad(top, 40);
+        let mut params = [0u8; 32];
+        let (class, parameter_count) = if backing.class == 0x70 {
+            // SYSTEM_DYNAMIC already represents a virtual context DMA.
+            params[..8].copy_from_slice(&offset.to_le_bytes());
+            params[8..16].copy_from_slice(&limit.to_le_bytes());
+            (0x70, 24)
+        } else {
+            if word(top, 12) != 2 {
+                return status::INVALID_CLASS;
+            }
+            let Some(allocation) = self.classes.memory.find(root, memory) else {
+                return status::INVALID_OBJECT;
+            };
+            if offset.checked_add(limit).is_none_or(|end| end >= allocation.size) {
+                return status::INVALID_ARGUMENT;
+            }
+            set_word(&mut params, 0, word(top, 4)); // hSubDevice
+            set_word(&mut params, 4, word(top, 16)); // flags
+            set_word(&mut params, 8, memory);
+            params[16..24].copy_from_slice(&offset.to_le_bytes());
+            params[24..32].copy_from_slice(&limit.to_le_bytes());
+            (2, 32)
+        };
+        let mut request = Alloc { root, parent: backing.parent, new: word(top, 8), class, flags: 0 };
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        let result = self.server.alloc(caller, &mut request, true, &mut params[..parameter_count], &mut bound);
+        if result == status::OK {
+            set_word(top, 8, request.new);
+        }
+        result
     }
 
     /// `NV_ESC_RM_ALLOC_MEMORY` with class 0x71 (`RmAllocOsDescriptor`): user pages are
@@ -1330,11 +1550,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.alloc_os_descriptor(os, engine, caller, top)
             }
             escape::RM_ALLOC_MEMORY
-                if matches!(word(top, 12), memory::CLASS_SYSTEM | memory::CLASS_VIDEO) =>
+                if matches!(word(top, 12), memory::CLASS_SYSTEM | memory::CLASS_VIDEO | memory::CLASS_REGISTER_MEMORY) =>
             {
                 self.alloc_legacy_memory(os, engine, caller, top)
             }
             escape::RM_ALLOC_MEMORY => status::INVALID_CLASS,
+            escape::RM_ALLOC_CONTEXT_DMA2 => self.alloc_legacy_context_dma(os, engine, caller, top),
             // 0x28 NV_ESC_RM_ALLOC_OBJECT (`_nv000637rm`): NVOS05_PARAMETERS { hRoot, hParent, hNew, hClass, status }.
             escape::RM_ALLOC_OBJECT => {
                 let mut req = Alloc {
@@ -1366,9 +1587,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     status::INVALID_CLIENT
                 } else {
                     match func {
-                        // NVOS32_FUNCTION_FREE (3): hMemory at +0x24.
+                        2 => self.alloc_heap_size(os, engine, caller, top), // NVOS32_FUNCTION_ALLOC_SIZE
+                        // NVOS32_FUNCTION_FREE (3): Free.hMemory at +0x2c.
                         3 => {
-                            let h_mem = word(top, 0x24);
+                            let h_mem = word(top, 0x2c);
                             let mut bound = Bound {
                                 classes: &mut self.classes,
                                 gpus: &mut self.gpus,
@@ -1446,7 +1668,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             | escape::RM_CONFIG_GET_EX
             | escape::RM_CONFIG_SET_EX
             | escape::RM_I2C_ACCESS
-            | escape::RM_ALLOC_CONTEXT_DMA2
             | escape::RM_BIND_CONTEXT_DMA => {
                 let h_client = word(top, 0);
                 if self.server.client_owner(h_client) != Some(caller.owner) {
@@ -1482,6 +1703,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         nested: &mut [u8],
         writes: &mut UserWrites,
     ) -> NvStatus {
+        if request.cmd == 0x00da_0001 {
+            return self.reference_semaphore_memory(os, engine, caller, request, params);
+        }
         if request.object == request.client
             && request.cmd != memory::CMD_ADDR_SPACE_TYPE
             && request.cmd != 0x275
@@ -1511,6 +1735,85 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             self.server
                 .control(caller, request, params, &NoSystem, &mut bound, writes)
         }
+    }
+
+    #[inline(never)]
+    fn reference_semaphore_memory(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        caller: &Caller,
+        request: &Control,
+        params: &mut [u8],
+    ) -> NvStatus {
+        let (client, handle) = (request.client, request.object);
+        if self.server.client_owner(client) != Some(caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        if params.len() != 8 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let Some(surface) = self.classes.find(client, handle) else {
+            return status::INVALID_OBJECT_HANDLE;
+        };
+        let Some(semaphore) = self.classes.semaphore_memory(client, handle, false) else {
+            return status::INVALID_OBJECT;
+        };
+        let Some(parent) = self.classes.find(client, surface.parent)
+            .filter(|parent| parent.kind == Kind::Subdevice) else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        if parent.gpu_id != semaphore.gpu {
+            return status::INVALID_DEVICE;
+        }
+        let (sem_request, max_request) = (word(params, 0), word(params, 4));
+        let submitted = self.classes.semaphore_memory(client, handle, true);
+        let same = submitted.is_some_and(|mem| mem.source_handle == semaphore.source_handle);
+        if (submitted.is_none() && max_request != 0) || (same && sem_request != max_request) {
+            return status::INVALID_PARAMETER;
+        }
+        let sem = match self.alias_semaphore_memory(caller, semaphore, client, parent.parent, sem_request) {
+            Ok(handle) => handle,
+            Err(st) => return st,
+        };
+        let max = match submitted {
+            Some(_) if same => Ok(sem),
+            Some(mem) => self.alias_semaphore_memory(caller, mem, client, parent.parent, max_request),
+            None => Ok(0),
+        };
+        match max {
+            Ok(max) => {
+                set_word(params, 0, sem);
+                set_word(params, 4, max);
+                status::OK
+            }
+            Err(st) => {
+                let mut bound = Bound {
+                    classes: &mut self.classes, gpus: &mut self.gpus, os, engine, nested: &mut [],
+                };
+                self.server.free(caller, client, sem, &mut bound);
+                st
+            }
+        }
+    }
+
+    fn alias_semaphore_memory(
+        &mut self,
+        caller: &Caller,
+        reference: crate::rmapi::gpu::SemaphoreMemory,
+        client: u32,
+        parent: u32,
+        mut handle: u32,
+    ) -> Result<u32, NvStatus> {
+        let system = resources::lookup(memory::CLASS_SYSTEM).ok_or(status::INVALID_CLASS)?;
+        let device = self.classes.find(client, parent).ok_or(status::INVALID_OBJECT_PARENT)?;
+        self.server.import_resource(caller, client, parent, &mut handle, system.class, system.internal_class, false)?;
+        self.classes.memory.insert(reference.object(client, handle))?;
+        self.classes.insert_entry(crate::rmapi::gpu::Entry {
+            client, parent, handle, kind: Kind::Memory, instance: 0,
+            cache_instance: None, va_mode: 0, va_plain: false, ..device
+        })?;
+        Ok(handle)
     }
 
     /// `NV_ESC_ATTACH_GPUS_TO_FD` (`nv.c:2525`): validates and attaches GPU IDs to a

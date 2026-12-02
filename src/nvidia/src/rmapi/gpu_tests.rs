@@ -1645,6 +1645,29 @@ fn nvml_client_escapes_and_rm_controls() {
 }
 
 #[test]
+fn device_caps_use_output_only_buffers() {
+    let mut top = [0u8; 32];
+    let mut params = [0u8; 16];
+    let cases = [(0x801102u32, 23), (0x801301, 3), (0x801401, 3), (0x801701, 2)];
+    for (cmd, bytes) in cases {
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        params[0] = bytes;
+        params[8..16].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+        let plan = ControlNode::<4, 16>::nested_plan(&top, &params).unwrap();
+        assert_eq!(
+            (plan.input, plan.output, plan.len),
+            (0, 0x7ffe_1000, usize::from(bytes))
+        );
+
+        params[0] = bytes + 1;
+        assert!(ControlNode::<4, 16>::nested_plan(&top, &params).is_none());
+        params[0] = bytes;
+        params[8..16].fill(0);
+        assert!(ControlNode::<4, 16>::nested_plan(&top, &params).is_none());
+    }
+}
+
+#[test]
 fn nvml_complete_parity_controls() {
     use super::nvml_ctrl;
     use super::server::Control;
@@ -3099,7 +3122,11 @@ fn wave7_all_remaining_rm_escapes_and_unknown_alloc_memory_class() {
         let (rc, top) = escape_call(&mut node, &c, &req, &mut Vec::new());
         assert_eq!(
             (esc, rc, word(&top, st_off)),
-            (esc, 0, status::NOT_SUPPORTED.0)
+            (esc, 0, if esc == escape::RM_ALLOC_CONTEXT_DMA2 {
+                status::OBJECT_NOT_FOUND.0
+            } else {
+                status::NOT_SUPPORTED.0
+            })
         );
     }
 }

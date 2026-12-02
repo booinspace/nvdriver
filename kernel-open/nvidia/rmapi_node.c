@@ -685,6 +685,37 @@ static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
         nv_rs_rmapi_alloc_destroy(alloc);
 }
 
+void *nv_rs_rmapi_os_retain_allocation(u64 token);
+void nv_rs_rmapi_os_put_allocation(void *allocation);
+
+void *nv_rs_rmapi_os_retain_allocation(u64 token)
+{
+    void *allocation;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    allocation = nv_rs_alloc_reg_retain(token);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return allocation;
+}
+
+void nv_rs_rmapi_os_put_allocation(void *allocation)
+{
+    nv_rs_rmapi_alloc_put(allocation);
+}
+
+u64 nv_rs_rmapi_os_map_kernel_video(u64 physical, u64 size);
+void nv_rs_rmapi_os_unmap_kernel_video(u64 address);
+
+u64 nv_rs_rmapi_os_map_kernel_video(u64 physical, u64 size)
+{
+    return (u64)(unsigned long)ioremap_wc(physical, size);
+}
+
+void nv_rs_rmapi_os_unmap_kernel_video(u64 address)
+{
+    iounmap((void __iomem *)(unsigned long)address);
+}
+
 /* Pins `count` user-space 4 KiB pages starting at `address` for class 0x71
  * (NV01_MEMORY_SYSTEM_OS_DESCRIPTOR) so UVM/GPU page tables can reference their physical
  * addresses directly. */
@@ -855,6 +886,24 @@ void nv_rs_rmapi_os_kernel_unmap(u64 token)
     if (alloc)
         nv_rs_rmapi_alloc_unmap(alloc);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+}
+
+u32 nv_rs_rmapi_os_kernel_address(u64 token, u64 size, u64 *address);
+u32 nv_rs_rmapi_os_kernel_address(u64 token, u64 size, u64 *address)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u32 rc = nv_rs_rmapi_os_kernel_map(token, size);
+
+    if (rc)
+        return rc;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (alloc && alloc->kernel)
+        *address = (unsigned long)alloc->kernel;
+    else
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
 }
 
 /* Kernel write into a system-memory allocation (e.g. 0xc36f0108 notifier update). */
@@ -1529,7 +1578,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 result = -ENOMEM;
                 goto out;
             }
-            if (copy_from_user(nested, u64_to_user_ptr(nested_in), nested_len)) {
+            if (!nested_in) {
+                memset(nested, 0, nested_len);
+            } else if (copy_from_user(nested, u64_to_user_ptr(nested_in), nested_len)) {
                 result = nv_rs_rmapi_copy_fault(request.command, top, request.size, false);
                 length = 0;
                 nested_len = 0;
@@ -1584,7 +1635,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             break;
         }
     }
-    if (nested_len && copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len))
+    if (nested_len && (nested_in || !*(u32 *)(top + 28)) &&
+        copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len))
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
     if (length && copy_to_user(u64_to_user_ptr(address), params, length))
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);

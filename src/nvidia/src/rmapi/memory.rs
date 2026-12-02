@@ -33,6 +33,7 @@ use nv_rs_abi::NvStatus;
 
 pub const CLASS_VIDEO: u32 = 0x40;
 pub const CLASS_SYSTEM: u32 = 0x3e;
+pub const CLASS_REGISTER_MEMORY: u32 = 0x3f;
 pub const CLASS_VIRTUAL: u32 = 0x50a0;
 pub const CLASS_OS_DESCRIPTOR: u32 = 0x71;
 /// 0xc361 `VOLTA_USERMODE_A`: BAR0+0x810000 (64 KiB write-only doorbell region; `_nv059710rm`).
@@ -862,7 +863,7 @@ pub struct System {
 }
 
 /// `sysmemConstruct` up to the page allocation. On success the block holds the reply.
-pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
+pub fn system(block: &mut [u8], display_supported: bool) -> Result<System, NvStatus> {
     let mut params = Params::read(block);
     validate(&mut params)?;
     if params.location() == 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -904,7 +905,7 @@ pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
         } else {
             -1
         },
-        refused: if params.attr2 & 0x1_0000 != 0 {
+        refused: if params.attr2 & 0x1_0000 != 0 && !display_supported {
             Some(status::INVALID_STATE)
         } else if params.attr2 >> 8 & 3 == 2 {
             Some(status::NOT_SUPPORTED)
@@ -1264,6 +1265,7 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus>;
     /// Hardware: the end of such a mapping.
     fn unmap_video(&mut self, gpu: u32, address: u64);
+    fn unmap_kernel_video(&mut self, _address: u64) {}
     /// Hardware: a CPU mapping of a BAR0 register window (`0xc361` usermode doorbell or
     /// `0x90e6` PMC page); returns the physical address (`BAR0 + offset`) and attaches an
     /// IO mapping context to `descriptor` (the device-node file).
@@ -1377,7 +1379,7 @@ pub enum Backing {
     },
     /// A range of an address space (the 0x90f1 object `space`); no range when the
     /// original made the object without one.
-    Virtual { space: u32, range: Option<Extent> },
+    Virtual { space: u32, range: Option<Extent>, sparse: bool, pte_kind: u8 },
     /// Pinned user pages.
     UserPages {
         lock: OsToken,
@@ -1409,6 +1411,7 @@ pub struct Mapping {
     /// The address the request returned; `NV_ESC_RM_UNMAP_MEMORY` names the mapping by it.
     pub address: u64,
     pub video: bool,
+    pub kernel_video: bool,
 }
 
 pub const OBJECTS: usize = 2560;
@@ -1517,12 +1520,19 @@ impl<A: RmAlloc> Table<A> {
         space: u32,
         block: &mut [u8],
         heap: &Heap,
+        reserved: Option<Extent>,
     ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
+        if let Some(range) = reserved {
+            if !self.scratch.try_push(range) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
         for object in self.objects.iter().flatten() {
             if let Backing::Virtual {
                 space: owner,
                 range: Some(ext),
+                ..
             } = object.backing
             {
                 if object.client == client && owner == space && !self.scratch.try_push(ext) {
@@ -1714,6 +1724,17 @@ impl<A: RmAlloc> Table<A> {
             })
             .nth(index)
     }
+    pub fn virtual_overlap_end(&self, client: u32, space: u32, start: u64, end: u64) -> u64 {
+        self.objects.iter().flatten().filter_map(|object| match object.backing {
+            Backing::Virtual { space: owner, range: Some(range), .. }
+                if object.client == client && owner == space && range.base < end && start <= range.last =>
+            {
+                range.last.checked_add(1)
+            }
+            _ => None,
+        }).max().unwrap_or(start)
+    }
+
     /// The `index`-th reservation in the address space `space` of `client`.
     pub fn virtual_extent(&self, client: u32, space: u32, index: usize) -> Option<Extent> {
         self.objects
@@ -1723,6 +1744,7 @@ impl<A: RmAlloc> Table<A> {
                 Backing::Virtual {
                     space: owner,
                     range,
+                    ..
                 } if object.client == client && owner == space => range,
                 _ => None,
             })

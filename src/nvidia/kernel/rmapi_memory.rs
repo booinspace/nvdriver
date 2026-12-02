@@ -220,6 +220,12 @@ impl OsMemory for KernelOs {
         }
     }
     fn unmap_video(&mut self, _: u32, _: u64) {}
+    fn unmap_kernel_video(&mut self, address: u64) {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_os_unmap_kernel_video(address: u64);
+        }
+        unsafe { nv_rs_rmapi_os_unmap_kernel_video(address) }
+    }
     /// BAR0 register-window mapping (`0xc361` usermode doorbell, `0x90e6` PMC page).
     fn map_register(
         &mut self,

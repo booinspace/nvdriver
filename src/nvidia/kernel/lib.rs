@@ -46,6 +46,8 @@ mod firmware_pack;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x;
 #[cfg(not(nv_rs_edu_guest))]
+mod ga10x_display;
+#[cfg(not(nv_rs_edu_guest))]
 mod ga10x_events;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_gsp;

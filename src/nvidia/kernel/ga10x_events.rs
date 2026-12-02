@@ -48,9 +48,8 @@ unsafe extern "C" {
     fn nv_rs_ga10x_events_enabled() -> bool;
 }
 
-/// Event slots: 0 = GR0 (subdevice notifier `NV2080_NOTIFIERS_GR0` 12), 1..10 = CE0..9 (`NV2080_NOTIFIERS_CE0`
-/// 23..32).
-pub(crate) const SLOTS: usize = 11;
+/// Slots for GR0, CE0..9, NVENC0..2, NVDEC0..7 and OFA0..1.
+pub(crate) const SLOTS: usize = 24;
 
 fn rd(pci: *mut c_void, a: u32) -> u32 {
     let mut v = u32::MAX;
@@ -212,8 +211,8 @@ static GA10X_OPS: IrqCallbacks = IrqCallbacks {
     thread: ga10x_thread,
 };
 
-/// At boot: GSP-RM's kernel interrupt table (`NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` 0x20800a5c, 0x840
-/// bytes: tableLen, table[128] of { u16 engineIdx; u32 pmcIntrMask, vectorStall, vectorNonStall }), the GR0
+/// At boot: GSP-RM's kernel interrupt table (`NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE`, 0x20800a5c:
+/// tableLen, table[128] of { u16 engineIdx; u32 pmcIntrMask, vectorStall, vectorNonStall }), the GR0
 /// (`MC_ENGINE_IDX_GR0` 84) and CE0..9 (15..24) non-stall vectors, then one MSI vector with our handler, nothing
 /// enabled until the first event is registered ([`arm`]).
 #[inline(never)]
@@ -226,9 +225,15 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     if !unsafe { nv_rs_ga10x_events_enabled() } {
         return Ok(());
     }
-    let mut p = crate::ga10x_mem::params(0x840)?;
+    // R620 extends the trailing metadata. The interrupt table stays in place.
+    let len = if g.wire_abi() == nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 {
+        0x850
+    } else {
+        0x840
+    };
+    let mut p = crate::ga10x_mem::params(len)?;
     let (c, s) = (g.mem.info.client, g.mem.info.subdevice);
-    let st = g.rm_control(c, s, 0x2080_0a5c, &mut p.get()[..0x840])?;
+    let st = g.rm_control(c, s, 0x2080_0a5c, &mut p.get()[..len])?;
     if st != 0 {
         return Err(crate::ga10x::status_to_errno(st));
     }
@@ -242,6 +247,9 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
         let slot = match idx {
             84 => 0,
             15..=24 => 1 + usize::from(idx - 15),
+            38..=40 => 11 + usize::from(idx - 38), // MC_ENGINE_IDX_NVENC
+            65..=72 => 14 + usize::from(idx - 65), // MC_ENGINE_IDX_NVDEC
+            81..=82 => 22 + usize::from(idx - 81), // MC_ENGINE_IDX_OFA
             _ => continue,
         };
         if nonstall != u32::MAX && nonstall < 32 * 64 {
@@ -271,6 +279,14 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
         u64::from(e.vec[4]),
         e.nleaf as u64,
     );
+    ga10x_gsp::note(
+        g.pci,
+        b"events: NVDEC0, NVENC0, OFA0 non-stall vectors\0",
+        u64::from(e.vec[14]),
+        u64::from(e.vec[11]),
+        u64::from(e.vec[22]),
+        0,
+    );
     if e.nleaf == 0 {
         return Err(ENODEV);
     }
@@ -282,6 +298,10 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     }
     e.irq.store(irq, Ordering::Release);
     Ok(())
+}
+
+pub(crate) fn fifo_event_available(g: &Ga10xGpu) -> bool {
+    g.ev.nleaf != 0 && !g.ev.irq.load(Ordering::Acquire).is_null()
 }
 
 /// A non-stall event was registered on a subdevice of the GPU: the interrupts go on (once).
@@ -361,8 +381,23 @@ pub(crate) fn slot_of_notifier(index: u32) -> Option<u32> {
     match index {
         12 => Some(0),
         23..=32 => Some(1 + index - 23),
+        38..=40 => Some(11 + index - 38),
+        14..=21 => Some(index),
+        152 => Some(22),
+        180 => Some(23),
         _ => None,
     }
+}
+
+pub(crate) fn semaphore_notifier_mask(g: &Ga10xGpu, index: u32) -> Option<u32> {
+    if !fifo_event_available(g) {
+        return None;
+    }
+    if index == 35 {
+        return Some(u32::MAX);
+    }
+    let slot = slot_of_notifier(index)?;
+    (g.ev.vec[slot as usize] != u32::MAX).then_some(1 << slot)
 }
 
 // ---- GV100 ----

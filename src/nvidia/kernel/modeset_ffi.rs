@@ -25,6 +25,126 @@ unsafe extern "C" {
 static mut MODESET_REG: ModesetRegistry = ModesetRegistry::new();
 static mut DISP_IRQS: DispIrqRegistry = DispIrqRegistry::new();
 static mut DISP_ENGINE: DisplayEngineState = DisplayEngineState::new_headless();
+
+/// The NVIDIA NVOS10_EVENT_KERNEL_CALLBACK_EX used by the NVKMS kernel client.
+#[derive(Clone, Copy)]
+struct FifoCallback {
+    client: u32,
+    parent: u32,
+    handle: u32,
+    gpu: u32,
+    func: usize,
+    arg: usize,
+    action: u32,
+}
+
+impl FifoCallback {
+    const EMPTY: Self = Self { client: 0, parent: 0, handle: 0, gpu: 0, func: 0, arg: 0, action: 0 };
+}
+
+static mut FIFO_CALLBACKS: [FifoCallback; 32] = [FifoCallback::EMPTY; 32];
+
+/// All callback records are accessed under nv_rs_rm_api_lock. NVKMS clears
+/// them with FREE and clears the registrations again when its module exits.
+unsafe fn fifo_callbacks() -> &'static mut [FifoCallback; 32] {
+    unsafe { &mut *ptr::addr_of_mut!(FIFO_CALLBACKS) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn fifo_event_op(
+    node: &crate::rmapi_node::Node,
+    escape: u32,
+    top: &mut [u8],
+    params: &[u8],
+) -> bool {
+    use nv_rs_core::gpu::ga10x_gsp::{rd32, rd64};
+    use nv_rs_core::rmapi::{gpu::Kind, status};
+
+    let rd = |data: &[u8], offset| rd32(data, offset).unwrap_or(0);
+    let client = rd(top, 0);
+    let parent = rd(top, 4);
+    let handle = rd(top, 8);
+    let callbacks = unsafe { fifo_callbacks() };
+    if escape == 0x29 {
+        let mut matched = false;
+        for event in callbacks {
+            if event.handle == 0 || event.client != client {
+                continue;
+            }
+            matched |= event.handle == handle;
+            if event.handle == handle || event.parent == handle || client == handle {
+                *event = FifoCallback::EMPTY;
+            }
+        }
+        if matched {
+            top[12..16].copy_from_slice(&0u32.to_le_bytes());
+        }
+        return matched;
+    }
+    let allocate = escape == 0x2b
+        && rd(top, 12) == 0x7e
+        && params.len() == 24
+        && rd(params, 12) == 0x0800_0023;
+    let configure = escape == 0x2a && handle == 0x2080_0301
+        && params.len() == 20 && rd(params, 0) == 35;
+    if !allocate && !configure {
+        return false;
+    }
+    let st = if allocate {
+        let gpu = node.classes.find(client, parent)
+            .filter(|entry| entry.kind == Kind::Subdevice)
+            .and_then(|entry| crate::ga10x::get(entry.gpu_id))
+            .filter(|g| crate::ga10x_events::fifo_event_available(g));
+        let callback = rd64(params, 16).unwrap_or(0) as *const [usize; 2];
+        if callback.is_null() || handle == 0 || rd(params, 0) != client {
+            status::INVALID_ARGUMENT
+        } else if let Some(g) = gpu {
+            if let Some(slot) = callbacks.iter_mut().find(|event| event.handle == 0) {
+                let [func, arg] = unsafe { ptr::read_unaligned(callback) };
+                if func == 0 {
+                    status::INVALID_POINTER
+                } else {
+                    *slot = FifoCallback { client, parent, handle, gpu: g.gpu_id, func, arg, action: 0 };
+                    crate::ga10x_events::arm(g);
+                    status::OK
+                }
+            } else {
+                status::INSUFFICIENT_RESOURCES
+            }
+        } else {
+            status::NOT_SUPPORTED
+        }
+    } else if rd(params, 4) > 2 {
+        status::INVALID_ARGUMENT
+    } else if let Some(event) = callbacks.iter_mut().find(|event| {
+        event.handle != 0 && event.client == client && event.parent == parent
+    }) {
+        event.action = rd(params, 4);
+        status::OK
+    } else {
+        status::INVALID_STATE
+    };
+    top[28..32].copy_from_slice(&st.0.to_le_bytes());
+    true
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn post_fifo_event(gpu: u32) {
+    for event in unsafe { fifo_callbacks() } {
+        if event.handle == 0 || event.gpu != gpu || event.action == 0 {
+            continue;
+        }
+        if event.action == 1 {
+            event.action = 0;
+        }
+        let callback: unsafe extern "C" fn(usize, *mut core::ffi::c_void, u32, u32, u32) =
+            unsafe { core::mem::transmute(event.func) };
+        // Like RM, call the module's notifier while the resource lock is held.
+        // NVKMS itself schedules the work that needs its own modeset lock.
+        unsafe { callback(event.arg, ptr::null_mut(), event.handle, 0, 0) };
+    }
+}
 static mut VERSION_CSTR_BUF: [u8; 64] = *b"580.178.04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
 /// Configures the live `DisplayEngineState` when a GPU's `NV_FUSE_STATUS_OPT_DISPLAY`
@@ -366,7 +486,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
     unsafe {
         // NVOS21_PARAMETERS at ops_cmd + 8:
         // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectNew, +0x0c hClass,
-        // +0x10 pAllocParms (u64), +0x18 status (u32)
+        // +0x10 pAllocParms (u64), +0x18 paramsSize, +0x1c status
         let h_object_new = *(nvos21.add(0x08) as *const u32);
         let h_class = *(nvos21.add(0x0c) as *const u32);
         if !DisplayProfile::is_display_rm_class(h_class) {
@@ -406,16 +526,35 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                 let cmd = *(nvos54.add(0x08) as *const u32);
                 let params_ptr = *(nvos54.add(0x10) as *const u64) as *mut u8;
                 let params_size = *(nvos54.add(0x18) as *const u32);
-                if let Some(status) = try_handle_disp_ctrl(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
+                let mut physical = false;
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    let client = *(nvos54 as *const u32);
+                    let object = *(nvos54.add(4) as *const u32);
+                    physical = crate::gsp_route::modeset_display_object(client, object);
+                }
+                if !physical {
+                    if let Some(status) = try_handle_disp_ctrl(cmd, params_ptr, params_size) {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
                 }
             }
             Some(RmKernelOp::Alloc) => {
                 let nvos21 = (ops_cmd as *mut u8).add(8);
-                if let Some(status) = try_handle_disp_alloc(nvos21) {
-                    *(nvos21.add(0x18) as *mut u32) = status;
-                    return;
+                let mut physical = false;
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    let class = *(nvos21.add(0xc) as *const u32);
+                    let client = *(nvos21 as *const u32);
+                    let parent = *(nvos21.add(4) as *const u32);
+                    physical = crate::gsp_route::modeset_display_parent(client, parent, class);
+                }
+                if !physical {
+                    if let Some(status) = try_handle_disp_alloc(nvos21) {
+                        *(nvos21.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
                 }
             }
             Some(RmKernelOp::Free) => {
@@ -438,6 +577,11 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
 pub unsafe extern "C" fn nv_rs_modeset_set_callbacks(cb: *const NvModesetCallbacks) -> i32 {
     unsafe {
         let _guard = LockGuard::acquire();
+        if cb.is_null() {
+            for event in fifo_callbacks() {
+                *event = FifoCallback::EMPTY;
+            }
+        }
         let val = if cb.is_null() { None } else { Some(*cb) };
         reg_mut().set_callbacks(val)
     }
