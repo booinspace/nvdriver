@@ -232,8 +232,11 @@ pub const fn is_null_command(cmd: u32) -> bool {
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
         0x0073_010c => Some(20),
+        0x0073_1369 => Some(64),
+        0x0080_1110 | 0x2080_1228 => Some(528),
         0x2080_0102 => Some(588),
         0x2080_0110 => Some(68),
+        0x2080_012f => Some(1_824),
         0x2080_019f => Some(688),
         0x2080_121b => Some(10_264),
         0x2080_3002 => Some(27_704),
@@ -255,8 +258,7 @@ pub fn control_size_matches(cmd: u32, size: u32) -> bool {
         .is_some_and(|m| m.param_size == size || r620_resized_control(cmd) == Some(size))
 }
 
-/// Static synthetic descriptors for controls handled outside the 580 class export table
-/// (`0x3d0f` OS-Unix 620 control, `0x20801802` bus info v1).
+/// Static descriptors for controls handled outside the 580 class export table.
 const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
     class: 0,
     id: 0x0000_3d0f,
@@ -269,6 +271,14 @@ const SYNTH_CMD_2080_1802: ControlMethod = ControlMethod {
     class: 0x4b01b3,
     id: 0x2080_1802,
     flags: 0x48,
+    access_right: 0,
+    param_size: 16,
+    handler: 0,
+};
+const SYNTH_CMD_2080_1301: ControlMethod = ControlMethod {
+    class: 0x4b01b3,
+    id: 0x2080_1301,
+    flags: 0x10118,
     access_right: 0,
     param_size: 16,
     handler: 0,
@@ -287,6 +297,7 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
     }
     match cmd {
         0x0000_3d0f => Some(&SYNTH_CMD_3D0F),
+        0x2080_1301 => Some(&SYNTH_CMD_2080_1301),
         0x2080_1802 => Some(&SYNTH_CMD_2080_1802),
         _ => None,
     }
@@ -1232,6 +1243,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_BUILD_VERSION_V2 => client::build_version_v2(params),
             client::CMD_FEATURES => client::features(system, params),
             client::CMD_ATTACHED_IDS => client::attached_ids(system, params),
+            client::CMD_DEVICE_IDS => client::device_ids(system, params),
+            crate::rmapi::ctrl_ext7::CMD_ROOT_0301 => {
+                crate::rmapi::ctrl_ext7::dispatch(request.cmd, params).unwrap_or(status::NOT_SUPPORTED)
+            }
             client::CMD_ID_INFO => client::id_info(system, params),
             client::CMD_ID_INFO_V2 => client::id_info_v2(system, params),
             client::CMD_PROBED_IDS => client::probed_ids(system, params),

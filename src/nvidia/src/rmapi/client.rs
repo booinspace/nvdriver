@@ -43,6 +43,7 @@ pub const CMD_P2P_CAPS_MATRIX: u32 = 0x13a;
 pub const CMD_FEATURES: u32 = 0x1f0;
 pub const CMD_ATTACHED_IDS: u32 = 0x201;
 pub const CMD_ID_INFO: u32 = 0x202;
+pub const CMD_DEVICE_IDS: u32 = 0x204;
 pub const CMD_ID_INFO_V2: u32 = 0x205;
 pub const CMD_PROBED_IDS: u32 = 0x214;
 pub const CMD_ATTACH_IDS: u32 = 0x215;
@@ -574,6 +575,16 @@ pub fn id_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
         }
         Err(status) => status,
     }
+}
+
+/// `NV0000_CTRL_CMD_GPU_GET_DEVICE_IDS` returns the mask of attached device instances.
+pub fn device_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    let mut mask = 0;
+    for gpu in (0..MAX_GPUS).map_while(|index| system.attached(index)) {
+        mask |= 1u32.checked_shl(gpu.device_instance).unwrap_or(0);
+    }
+    put(params, 0, mask);
+    status::OK
 }
 
 /// 0x288 `NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS` (3076 bytes). The original walks the

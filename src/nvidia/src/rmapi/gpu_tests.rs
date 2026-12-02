@@ -3185,13 +3185,16 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
     assert_eq!(control_info(0x0000_3d0f).unwrap().param_size, 4);
     assert_eq!(control_info(0x2080_1802).unwrap().param_size, 16);
 
-    // All 10 R620 resized controls match both 580 and 620 sizes cleanly.
+    // R620 resized controls accept their new sizes alongside the R580 sizes.
     for &(cmd, r620_sz) in &[
         (0x0073_010cu32, 20u32),
+        (0x0080_1110, 528),
         (0x2080_0102, 588),
         (0x2080_0110, 68),
+        (0x2080_012f, 1_824),
         (0x2080_019f, 688),
         (0x2080_121b, 10_264),
+        (0x2080_1228, 528),
         (0x2080_3002, 27_704),
         (0x2080_852e, 1_432),
         (0x2080_a612, 54_352),

@@ -23,6 +23,17 @@ pub const CMD_DEV_FB_1301: u32 = 0x0080_1301;
 pub const CMD_DEV_HOST_1401: u32 = 0x0080_1401;
 /// `_nv022182rm` (16 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
 pub const CMD_DEV_FIFO_1701: u32 = 0x0080_1701;
+
+/// Inline RM control, byte count returned to the caller, and full inline parameter size.
+pub const fn device_caps_inline(cmd: u32) -> Option<(u32, usize, usize)> {
+    match cmd {
+        CMD_DEV_GR_1102 => Some((0x0080_1109, 23, 48)),
+        CMD_DEV_FB_1301 => Some((0x0080_1307, 3, 3)),
+        CMD_DEV_HOST_1401 => Some((0x0080_1402, 3, 3)),
+        CMD_DEV_FIFO_1701 => Some((0x0080_1713, 2, 2)),
+        _ => None,
+    }
+}
 /// `_nv022262rm` (64 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_DMA_1815: u32 = 0x0080_1815;
 /// `_nv022255rm` (4 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
