@@ -975,6 +975,24 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
     }
 }
 
+/// RM object tables and GSP transport share this lock with the ioctl node.
+pub(crate) struct NodeLock;
+
+impl NodeLock {
+    pub(crate) fn acquire() -> Self {
+        unsafe extern "C" { fn nv_rs_rmapi_node_lock(); }
+        unsafe { nv_rs_rmapi_node_lock() };
+        Self
+    }
+}
+
+impl Drop for NodeLock {
+    fn drop(&mut self) {
+        unsafe extern "C" { fn nv_rs_rmapi_node_unlock(); }
+        unsafe { nv_rs_rmapi_node_unlock() };
+    }
+}
+
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
 /// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy (caller defers).

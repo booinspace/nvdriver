@@ -34,15 +34,16 @@ unsafe extern "C" {
 static mut UVM_IFACE: UvmInterfaceRegistry = UvmInterfaceRegistry::new(false, false);
 static mut UVM_RUNLIST_SCRATCH: [(u16, u16, u64, u64); 32] = [(0, 0, 0, 0); 32];
 
-struct LockGuard;
+struct LockGuard {
+    _node: crate::rmapi_node::NodeLock,
+}
 
 impl LockGuard {
     #[inline(always)]
     unsafe fn acquire() -> Self {
-        unsafe {
-            nv_rs_rm_api_lock();
-            Self
-        }
+        let node = crate::rmapi_node::NodeLock::acquire();
+        unsafe { nv_rs_rm_api_lock() };
+        Self { _node: node }
     }
 }
 

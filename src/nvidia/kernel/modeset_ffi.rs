@@ -515,6 +515,9 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         if ops_cmd.is_null() {
             return;
         }
+        // NVKMS uses a separate registry mutex, but its RM calls must share
+        // the userspace node's GSP queue and object-table lock.
+        let _node = crate::rmapi_node::NodeLock::acquire();
         let _guard = LockGuard::acquire();
         let op_raw = *(ops_cmd as *const u32);
         match RmKernelOp::from_u32(op_raw) {
@@ -576,6 +579,7 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_set_callbacks(cb: *const NvModesetCallbacks) -> i32 {
     unsafe {
+        let _node = crate::rmapi_node::NodeLock::acquire();
         let _guard = LockGuard::acquire();
         if cb.is_null() {
             for event in fifo_callbacks() {
