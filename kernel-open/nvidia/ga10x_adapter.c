@@ -26,6 +26,16 @@ void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 static bool ga10x_gsp = true;
 module_param(ga10x_gsp, bool, 0444);
 MODULE_PARM_DESC(ga10x_gsp, "GA10x: boot GSP-RM and run the kernel-side RM in ga10x*.rs; 0 = gsp_bringup's own path (default: 1)");
+static bool ga10x_firmware_contexts;
+module_param(ga10x_firmware_contexts, bool, 0444);
+MODULE_PARM_DESC(ga10x_firmware_contexts, "GA102 R620: use GSP-managed graphics context buffers (experimental)");
+
+bool nv_rs_ga10x_firmware_contexts_enabled(void);
+bool nv_rs_ga10x_firmware_contexts_enabled(void)
+{
+    return ga10x_firmware_contexts;
+}
+
 static bool ga10x_events = true;
 module_param(ga10x_events, bool, 0444);
 MODULE_PARM_DESC(ga10x_events, "GA10x and GV100: RM events from the engines' non-stall interrupts (default: 1)");
@@ -108,7 +118,8 @@ struct nv_rs_ga10x_pci_info {
     u32 domain;
     u32 link_cap;
     u8 is_passthru;
-    u8 pad2[7];
+    u8 pad2[3];
+    u32 chipset_l1ss;
 };
 
 int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out);
@@ -117,6 +128,7 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
     struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
     u16 cmd = 0;
     u32 devcap = 0;
+    struct pci_dev *upstream;
     int i;
 
     if (!pdev || !out)
@@ -143,6 +155,13 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
     out->page_size = PAGE_SIZE;
     out->domain = (u32)pci_domain_nr(pdev->bus);
     pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &out->link_cap);
+    upstream = pci_upstream_bridge(pdev);
+    if (upstream) {
+        int l1ss = pci_find_ext_capability(upstream, PCI_EXT_CAP_ID_L1SS);
+
+        if (l1ss)
+            pci_read_config_dword(upstream, l1ss + PCI_L1SS_CTL1, &out->chipset_l1ss);
+    }
 #ifdef CONFIG_X86
     out->is_passthru = boot_cpu_has(X86_FEATURE_HYPERVISOR) ? 1u : 0u;
 #endif
