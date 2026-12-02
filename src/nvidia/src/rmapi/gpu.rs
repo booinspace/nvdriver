@@ -4487,7 +4487,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Some(facts) if facts.boot0 != 0 => facts.video.map(|region| (region, facts.is_ga10x())),
             _ => None,
         };
-        let Some((region, allow_single_run_page_list)) = region else {
+        let Some((region, ga10x)) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
             return status::NOT_SUPPORTED;
         };
@@ -4499,7 +4499,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let granted = match self
             .classes
             .memory
-            .video_alloc(device.gpu_id, &mut reply, &region, allow_single_run_page_list)
+            .video_alloc(device.gpu_id, &mut reply, &region, ga10x)
         {
             Ok(granted) => granted,
             Err(status) => return status,
@@ -4686,15 +4686,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 base: vaspace::GSP_SERVER_VA_START,
                 last: vaspace::GSP_GR_VA_END - 1,
             });
+        let ga10x = self.gpus.facts_mut(device.gpu_id).is_some_and(|gpu| gpu.is_ga10x());
         let reserves = memory::virtual_reserves(params);
         let sparse = get(params, 8) & memory::FLAG_SPARSE != 0;
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
+        let os = &*self.os;
         let range =
             match self
                 .classes
                 .memory
-                .virtual_alloc(object.client, handle, &mut reply, &heap, reserved)
+                .virtual_alloc(object.client, handle, &mut reply, &heap, reserved, ga10x, |visit| {
+                    os.visit_dma_ranges(device.gpu_id, object.client, device.handle, handle, visit)
+                })
             {
                 Ok(range) => range,
                 Err(status) => return status,

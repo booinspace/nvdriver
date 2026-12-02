@@ -321,6 +321,20 @@ pub(crate) fn dma_mapping_slot(g: &Ga10xGpu) -> Option<usize> {
     g.objs.dma_maps.iter().position(|slot| slot.size == 0)
 }
 
+#[inline(never)]
+pub(crate) fn visit_dma_ranges(
+    g: &Ga10xGpu,
+    root: u64,
+    visit: &mut dyn FnMut(nv_rs_core::rmapi::memory::Extent) -> Result<(), nv_rs_abi::NvStatus>,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    use nv_rs_core::rmapi::memory::Extent;
+    for map in g.objs.dma_maps.iter().filter(|map| map.size != 0 && map.root == root) {
+        let page = if map.big { 65536 } else { 4096 };
+        visit(Extent { base: map.address, last: map.address + fw::align_up(map.size, page) - 1 })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn dma_overlap_end(g: &Ga10xGpu, root: u64, address: u64, size: u64) -> u64 {
     g.objs.dma_maps.iter().filter_map(|m| {
         let page = if m.big { 65536 } else { 4096 };

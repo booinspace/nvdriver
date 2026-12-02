@@ -300,11 +300,35 @@ fn requested_alignment(params: &Params) -> u64 {
 /// The attribute work of `memmgrAllocResources` and `memmgrAllocHal_GM107` for a request
 /// without compression: type range, LOCATION and page-size write-back, alignment, the
 /// GPU-cacheable default and the ZBC preference. Returns (page size, alignment).
-fn resources(params: &mut Params, space: Space) -> Result<(u64, u64), NvStatus> {
-    // A depth surface (type 1) needs a depth format, which a plain request has not.
-    if params.kind > 17 || params.kind == 1 {
+fn resources(params: &mut Params, space: Space, ga10x: bool) -> Result<(u64, u64), NvStatus> {
+    if params.kind > 17 {
         return Err(status::INVALID_ARGUMENT);
     }
+    let pte_kind = if params.kind == 1 { // NVOS32_TYPE_DEPTH
+        if !ga10x || space == Space::System {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if (params.attr >> 12) & 3 == 1 { // NVOS32_ATTR_COMPR_REQUIRED
+            return Err(status::NOT_SUPPORTED);
+        }
+        let z_type = (params.attr >> 18) & 1;
+        let packing = (params.attr >> 19) & 7;
+        let depth = params.attr & 7;
+        // GA10x uses memmgrChooseKindZ_TU102 for uncompressed depth.
+        match (z_type, packing, depth) {
+            (_, 0, 1) => 0x02,  // S8
+            (0, 7, _) => 0x01,  // Z16
+            (0, 1 | 4, _) => 0x03, // S8Z24 / X8Z24
+            (0, 0 | 3, _) => 0x05, // Z24S8 / Z24X8
+            (1, 2, _) => 0x06,  // Z32F uses GENERIC_MEMORY
+            (1, 5, _) => 0x04,  // ZF32_X24S8
+            _ => return Err(status::INVALID_ARGUMENT),
+        }
+    } else if params.attr & 0x2_0000 != 0 {
+        if ga10x { 0x06 } else { 0xfe } // GENERIC_MEMORY / GENERIC_16BX2
+    } else {
+        0
+    };
     match space {
         Space::Virtual => params.set_location(3),
         // PCI and ANY become PCI, or VIDMEM for what is allocated as framebuffer memory;
@@ -354,9 +378,7 @@ fn resources(params: &mut Params, space: Space) -> Result<(u64, u64), NvStatus> 
     if params.attr2 & 0x2_0000 == 0 {
         params.attr2 = params.attr2 & !3 | 1;
     }
-    // The page-table kind the original chooses: 0, or 0xfe with a format override
-    // (attr bit 17).
-    params.format = if params.attr & 0x2_0000 != 0 { 0xfe } else { 0 };
+    params.format = pte_kind;
     params.zcull = 0;
     let align = if params.flags & FLAG_HOST_PAGE != 0 && space == Space::Framebuffer {
         align.max(PAGE_4K)
@@ -658,10 +680,10 @@ fn video_sorted(
     block: &mut [u8],
     region: &VideoRegion,
     sorted_used: &[Extent],
-    allow_single_run_page_list: bool,
+    ga10x: bool,
 ) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
-    let result = video_request(&mut params, region, Some(sorted_used), None, allow_single_run_page_list);
+    let result = video_request(&mut params, region, Some(sorted_used), None, ga10x);
     if result.is_ok() {
         params.write(block);
     }
@@ -673,7 +695,7 @@ fn video_request(
     region: &VideoRegion,
     sorted_used: Option<&[Extent]>,
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
-    allow_single_run_page_list: bool,
+    ga10x: bool,
 ) -> Result<Video, NvStatus> {
     validate(params)?;
     if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -700,7 +722,7 @@ fn video_request(
     // A single consecutive run can back a page-list request without changing its
     // NVOS32_ATTR_PHYSICALITY_NONCONTIGUOUS descriptor attribute.
     let page_list = params.physicality() == 1;
-    if page_list && !allow_single_run_page_list {
+    if page_list && !ga10x {
         return Err(status::NOT_SUPPORTED);
     }
     let (mut attr, mut attr2) = (params.attr, params.attr2);
@@ -819,7 +841,7 @@ fn video_request(
     };
     params.set_physicality(if page_list { 1 } else { 2 });
     // memmgrAllocResources and vidmemAllocResources; the frames go back on a failure.
-    let (page, _) = resources(params, Space::Framebuffer)?;
+    let (page, _) = resources(params, Space::Framebuffer, ga10x)?;
     if params.flags & VIRTUAL_ONLY != 0 || params.attr2 & 0x40 != 0 || params.space != 0 {
         return Err(status::INVALID_ARGUMENT);
     }
@@ -881,7 +903,7 @@ pub fn system(block: &mut [u8], display_supported: bool) -> Result<System, NvSta
     } else {
         Space::System
     };
-    let (page, _) = resources(&mut params, space)?;
+    let (page, _) = resources(&mut params, space, false)?;
     if params.flags & (VIRTUAL_ONLY | FLAG_FIXED) != 0
         || params.attr2 & 0x40 != 0
         || params.space != 0
@@ -938,7 +960,7 @@ pub fn virtual_memory(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
-    let result = virtual_request(&mut params, heap, None, Some(used));
+    let result = virtual_request(&mut params, heap, None, Some(used), false);
     if result.is_ok() {
         params.write(block);
     }
@@ -950,9 +972,10 @@ pub fn virtual_memory_sorted(
     block: &mut [u8],
     heap: &Heap,
     sorted_used: &[Extent],
+    ga10x: bool,
 ) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
-    let result = virtual_request(&mut params, heap, Some(sorted_used), None);
+    let result = virtual_request(&mut params, heap, Some(sorted_used), None, ga10x);
     if result.is_ok() {
         params.write(block);
     }
@@ -984,6 +1007,7 @@ fn virtual_request(
     heap: &Heap,
     sorted_used: Option<&[Extent]>,
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
+    ga10x: bool,
 ) -> Result<Option<Extent>, NvStatus> {
     validate(params)?;
     if params.flags & FLAG_VIRTUAL == 0 {
@@ -991,7 +1015,7 @@ fn virtual_request(
     }
     let default_page = params.page_attr() == 0;
     let request_page = params.page_attr();
-    let (page, align) = resources(params, Space::Virtual)?;
+    let (page, align) = resources(params, Space::Virtual, ga10x)?;
     if params.flags & FLAG_KERNEL_PRIVILEGED != 0 {
         return Err(status::INSUFFICIENT_PERMISSIONS);
     }
@@ -1250,6 +1274,17 @@ pub trait OsMemory {
     /// reservation that is neither lazy nor externally managed (`mmuWalkReserveEntries`,
     /// from the memory manager's page-level pools, which are framebuffer memory).
     fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus;
+    /// Visit live DMA mappings that occupy VA outside ordinary virtual reservations.
+    fn visit_dma_ranges(
+        &self,
+        _gpu: u32,
+        _client: u32,
+        _device: u32,
+        _space: u32,
+        _visit: &mut dyn FnMut(Extent) -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        Ok(())
+    }
     /// Hardware: the three cache operations the original issues when GPU-cacheable system
     /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
     fn flush_gpu_cache(&mut self, gpu: u32);
@@ -1499,7 +1534,7 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         block: &mut [u8],
         region: &VideoRegion,
-        allow_single_run_page_list: bool,
+        ga10x: bool,
     ) -> Result<Video, NvStatus> {
         self.scratch.clear();
         for object in self.objects.iter().flatten() {
@@ -1516,7 +1551,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
-        video_sorted(block, region, self.scratch.as_slice(), allow_single_run_page_list)
+        video_sorted(block, region, self.scratch.as_slice(), ga10x)
     }
     /// Allocates a virtual-memory extent in O(N log N) using `self.scratch`.
     pub fn virtual_alloc(
@@ -1526,6 +1561,8 @@ impl<A: RmAlloc> Table<A> {
         block: &mut [u8],
         heap: &Heap,
         reserved: Option<Extent>,
+        ga10x: bool,
+        visit_dma: impl FnOnce(&mut dyn FnMut(Extent) -> Result<(), NvStatus>) -> Result<(), NvStatus>,
     ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
         if let Some(range) = reserved {
@@ -1545,8 +1582,24 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
-        virtual_memory_sorted(block, heap, self.scratch.as_slice())
+        visit_dma(&mut |range| {
+            self.scratch.try_push(range).then_some(()).ok_or(status::INSUFFICIENT_RESOURCES)
+        })?;
+        let used = self.scratch.as_mut_slice();
+        sort_extents_by_base(used);
+        // A DMA mapping can be contained in an existing reservation. Merge the
+        // two lists so the descending free-gap scan also sees the full extent.
+        let mut count = 0;
+        for index in 0..used.len() {
+            let range = used[index];
+            if count > 0 && range.base <= used[count - 1].last {
+                used[count - 1].last = used[count - 1].last.max(range.last);
+            } else {
+                used[count] = range;
+                count += 1;
+            }
+        }
+        virtual_memory_sorted(block, heap, &used[..count], ga10x)
     }
     pub fn find(&self, client: u32, handle: u32) -> Option<Object> {
         self.objects
@@ -1966,6 +2019,42 @@ mod tests {
     }
 
     #[test]
+    fn ga10x_allocates_steamvr_multisampled_depth_surface() {
+        let mut block = [0; PARAMS];
+        put(&mut block, 0, 0x474c_0000);
+        put(&mut block, 4, 1);
+        put(&mut block, 8, 0x800d);
+        put(&mut block, 24, 0x080a_2034);
+        put(&mut block, 28, 4);
+        put_quad(&mut block, 64, 0x03a0_0000);
+        let region = VideoRegion { base: 0, last: 0x7fff_ffff };
+
+        assert_eq!(video_sorted(&mut block, &region, &[], false), Err(status::NOT_SUPPORTED));
+        let granted = video_sorted(&mut block, &region, &[], true).unwrap();
+        assert_eq!(granted.size, 0x03a0_0000);
+        assert_eq!(granted.pte_kind, 0x03);
+        assert_eq!(Params::read(&block).attr & 0x3000, 0);
+        let heap = Heap { start: 0, limit: 0x7fff_ffff, externally_owned: false };
+        put(&mut block, 8, FLAG_VIRTUAL);
+        assert!(virtual_memory_sorted(&mut block, &heap, &[], true).unwrap().is_some());
+        assert_eq!(Params::read(&block).format, 0x03);
+    }
+
+    #[test]
+    fn ga10x_returns_the_native_generic_block_linear_kind() {
+        let mut block = [0; PARAMS];
+        put(&mut block, 0, 1);
+        put(&mut block, 24, 0x2_0000);
+        put_quad(&mut block, 64, 0x20_0000);
+        let region = VideoRegion { base: 0, last: 0x7fff_ffff };
+        let original = block;
+        assert_eq!(video_sorted(&mut block, &region, &[], true).unwrap().pte_kind, 0x06);
+        assert_eq!(Params::read(&block).format, 0x06);
+        block = original;
+        assert_eq!(video_sorted(&mut block, &region, &[], false).unwrap().pte_kind, 0xfe);
+    }
+
+    #[test]
     fn workload_video_request() {
         // The first video memory request of the captured CUDA run.
         let mut block = [0u8; PARAMS];
@@ -1994,6 +2083,40 @@ mod tests {
         assert_eq!(
             (reply.size, reply.alignment, reply.offset, reply.limit),
             (0x40_0000, 0x20_0000, 0x40_0000, 0x3f_ffff)
+        );
+    }
+
+    #[test]
+    fn virtual_reservation_skips_live_dma_mappings() {
+        let mut table: Table = Table::new();
+        let heap = Heap { start: 0x1_0000, limit: 0xfff_ffff, externally_owned: false };
+        let mut request = [0; PARAMS];
+        put(&mut request, 0, 1);
+        put(&mut request, 8, FLAG_VIRTUAL);
+        put_quad(&mut request, 64, 0x400_0000);
+        let occupied = Extent { base: 0x1_0000, last: 0x200_ffff };
+
+        let range = table.virtual_alloc(1, 0, &mut request, &heap, None, true, |visit| {
+            visit(occupied)
+        }).unwrap().unwrap();
+        assert_eq!(range.base, 0x0220_0000);
+        assert_eq!(range.last - range.base + 1, 0x400_0000);
+    }
+
+    #[test]
+    fn descending_virtual_reservation_keeps_nested_dma_ranges_occupied() {
+        let mut table: Table = Table::new();
+        let heap = Heap { start: 0x1_0000, limit: 0x041f_ffff, externally_owned: false };
+        let mut request = [0; PARAMS];
+        put(&mut request, 0, 1);
+        put(&mut request, 8, FLAG_VIRTUAL | FLAG_GROWS_DOWN);
+        put_quad(&mut request, 64, 0x10_0000);
+        let reserved = Extent { base: 0x10_0000, last: heap.limit };
+        let nested = Extent { base: 0x20_0000, last: 0x2f_ffff };
+
+        assert_eq!(
+            table.virtual_alloc(1, 0, &mut request, &heap, Some(reserved), true, |visit| visit(nested)),
+            Err(status::INSUFFICIENT_RESOURCES)
         );
     }
 

@@ -187,6 +187,23 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn visit_dma_ranges(
+        &self,
+        gpu: u32,
+        client: u32,
+        device: u32,
+        space: u32,
+        visit: &mut dyn FnMut(nv_rs_core::rmapi::memory::Extent) -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        if let Some(gpu) = crate::ga10x::get(gpu) {
+            let handle = if space == 0 { device } else { space };
+            if let Some(root) = crate::ga10x_objects::vas_root(gpu, client, handle) {
+                crate::ga10x_objects::visit_dma_ranges(gpu, root, visit)?;
+            }
+        }
+        Ok(())
+    }
     /// Counts the request and touches nothing. The original writes 1 to BAR0 0x70000,
     /// 0x70010 and 0x70004 and polls each; that needs the GPU's register mapping.
     fn flush_gpu_cache(&mut self, _gpu: u32) {
