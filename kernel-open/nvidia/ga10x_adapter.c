@@ -4,6 +4,7 @@
 #include <linux/acpi.h>
 #include <linux/capability.h>
 #include <linux/delay.h>
+#include <linux/dma-map-ops.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
@@ -22,6 +23,14 @@
 #include "pci_adapter.h"
 
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
+
+bool nv_rs_ga10x_host_dma_coherent(struct nv_rs_pci *pci);
+bool nv_rs_ga10x_host_dma_coherent(struct nv_rs_pci *pci)
+{
+    struct device *dev = nv_rs_pci_device(pci);
+
+    return dev && dev_is_dma_coherent(dev);
+}
 
 static bool ga10x_gsp = true;
 module_param(ga10x_gsp, bool, 0444);

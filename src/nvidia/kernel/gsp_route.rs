@@ -26,6 +26,7 @@ unsafe extern "C" {
         d: u64,
     );
     fn nv_rs_ga10x_route_trace() -> bool;
+    fn nv_rs_ga10x_host_dma_coherent(pci: *mut core::ffi::c_void) -> bool;
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
@@ -372,6 +373,26 @@ pub(crate) fn class_list_v1(
 }
 
 #[inline(never)]
+fn bus_info_v2(g: &mut Ga10xGpu, client: u32, subdevice: u32, params: &mut [u8]) -> u32 {
+    let count = rd(params, 0) as usize;
+    if count == 0 || count > 52 || params.len() != 420 {
+        return ST_INVALID_ARGUMENT;
+    }
+    let result = g.rm_control(client, subdevice, 0x2080_1823, params);
+    if result == Ok(0) && unsafe { nv_rs_ga10x_host_dma_coherent(g.pci) } {
+        for info in params[4..4 + 8 * count].chunks_exact_mut(8) {
+            if rd(info, 0) == 0x0b {
+                // The firmware's PCIe view does not include the host's DMA
+                // coherency. Linux establishes it for this device and our
+                // host mappings support snooped CTXDMA and GPU page tables.
+                wr(info, 4, rd(info, 4) | 0x5);
+            }
+        }
+    }
+    status(result)
+}
+
+#[inline(never)]
 fn bus_info_v1(
     g: &mut Ga10xGpu,
     client: u32,
@@ -386,11 +407,11 @@ fn bus_info_v1(
     let v2 = scratch(420);
     wr(v2, 0, count as u32);
     fw::copy(&mut v2[4..], nested);
-    let r = g.rm_control(client, subdevice, 0x2080_1823, v2);
-    if r == Ok(0) {
+    let st = bus_info_v2(g, client, subdevice, v2);
+    if st == 0 {
         fw::copy(nested, &v2[4..4 + 8 * count]);
     }
-    status(r)
+    st
 }
 
 /// NVKMS allocates its discovery handles in host RM. Run these queries on
@@ -1084,6 +1105,10 @@ pub(crate) fn pre(
         }
         0x2080_1802 if m.class == 0x2080 => {
             wr(top, 28, bus_info_v1(g, client, object, params, nested));
+            return Some(0);
+        }
+        0x2080_1823 if m.class == 0x2080 => {
+            wr(top, 28, bus_info_v2(g, client, object, params));
             return Some(0);
         }
         0x2080_1702 if unsafe { nv_rs_ga10x_route_trace() } => {
