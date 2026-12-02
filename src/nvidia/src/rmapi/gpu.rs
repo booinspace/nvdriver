@@ -4484,10 +4484,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_OBJECT_PARENT;
         };
         let region = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.boot0 != 0 => facts.video,
+            Some(facts) if facts.boot0 != 0 => facts.video.map(|region| (region, facts.is_ga10x())),
             _ => None,
         };
-        let Some(region) = region else {
+        let Some((region, allow_single_run_page_list)) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
             return status::NOT_SUPPORTED;
         };
@@ -4499,7 +4499,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let granted = match self
             .classes
             .memory
-            .video_alloc(device.gpu_id, &mut reply, &region)
+            .video_alloc(device.gpu_id, &mut reply, &region, allow_single_run_page_list)
         {
             Ok(granted) => granted,
             Err(status) => return status,

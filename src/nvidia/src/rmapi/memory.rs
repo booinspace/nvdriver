@@ -646,7 +646,7 @@ pub fn video(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
-    let result = video_request(&mut params, region, None, Some(used));
+    let result = video_request(&mut params, region, None, Some(used), false);
     if result.is_ok() {
         params.write(block);
     }
@@ -654,13 +654,14 @@ pub fn video(
 }
 
 /// Fast O(N) variant of [`video`] when the caller already has a sorted slice of used extents.
-pub fn video_sorted(
+fn video_sorted(
     block: &mut [u8],
     region: &VideoRegion,
     sorted_used: &[Extent],
+    allow_single_run_page_list: bool,
 ) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
-    let result = video_request(&mut params, region, Some(sorted_used), None);
+    let result = video_request(&mut params, region, Some(sorted_used), None, allow_single_run_page_list);
     if result.is_ok() {
         params.write(block);
     }
@@ -672,6 +673,7 @@ fn video_request(
     region: &VideoRegion,
     sorted_used: Option<&[Extent]>,
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
+    allow_single_run_page_list: bool,
 ) -> Result<Video, NvStatus> {
     validate(params)?;
     if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -694,9 +696,11 @@ fn video_request(
     if params.attr2 & 0x400 != 0 || params.flags & (FLAG_WPR1 | FLAG_WPR2) != 0 || !managed {
         return Err(status::INVALID_STATE);
     }
-    // _vidmemPmaAllocate.
-    if params.physicality() == 1 {
-        // A page list no reply shows: not established.
+    // The GA10x host page-table path addresses each framebuffer page itself.
+    // A single consecutive run can back a page-list request without changing its
+    // NVOS32_ATTR_PHYSICALITY_NONCONTIGUOUS descriptor attribute.
+    let page_list = params.physicality() == 1;
+    if page_list && !allow_single_run_page_list {
         return Err(status::NOT_SUPPORTED);
     }
     let (mut attr, mut attr2) = (params.attr, params.attr2);
@@ -813,7 +817,7 @@ fn video_request(
         }
         return Err(status::NOT_SUPPORTED);
     };
-    params.set_physicality(2);
+    params.set_physicality(if page_list { 1 } else { 2 });
     // memmgrAllocResources and vidmemAllocResources; the frames go back on a failure.
     let (page, _) = resources(params, Space::Framebuffer)?;
     if params.flags & VIRTUAL_ONLY != 0 || params.attr2 & 0x40 != 0 || params.space != 0 {
@@ -1495,6 +1499,7 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         block: &mut [u8],
         region: &VideoRegion,
+        allow_single_run_page_list: bool,
     ) -> Result<Video, NvStatus> {
         self.scratch.clear();
         for object in self.objects.iter().flatten() {
@@ -1511,7 +1516,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
-        video_sorted(block, region, self.scratch.as_slice())
+        video_sorted(block, region, self.scratch.as_slice(), allow_single_run_page_list)
     }
     /// Allocates a virtual-memory extent in O(N log N) using `self.scratch`.
     pub fn virtual_alloc(
@@ -1936,6 +1941,28 @@ mod tests {
                 kernel_mapped: false,
             }
         ));
+    }
+
+    #[test]
+    fn ga10x_dpb_uses_a_consecutive_framebuffer_page_list() {
+        let mut block = [0; PARAMS];
+        put(&mut block, 0, 0x474c_0000);
+        put(&mut block, 4, 2); // image
+        put(&mut block, 8, 0x810d); // observed NVOS32 flags, excluding HANDLE_PROVIDED
+        put(&mut block, 24, 0x0902_2004);
+        put(&mut block, 28, 4);
+        put_quad(&mut block, 64, 0x0258_0000);
+        put_quad(&mut block, 72, PAGE_64K);
+        let region = VideoRegion { base: 0, last: 0x07ff_ffff };
+        let used = [Extent { base: 0, last: 0x0f_ffff }];
+
+        assert!(matches!(video_sorted(&mut block, &region, &used, false),
+            Err(status::NOT_SUPPORTED)));
+        let granted = video_sorted(&mut block, &region, &used, true).unwrap();
+        assert_eq!(granted.size, 0x0258_0000);
+        assert_eq!(granted.page, PAGE_64K);
+        assert_eq!(granted.offset % PAGE_64K, 0);
+        assert_eq!(Params::read(&block).physicality(), 1);
     }
 
     #[test]
