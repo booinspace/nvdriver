@@ -110,6 +110,7 @@ pub const CLASS_AMP_NVJPG: u32 = 0xc4d1;
 pub const CLASS_HOPPER_NVJPG: u32 = 0xc9d1;
 pub const CLASS_MEMORY_MULTICAST_FABRIC: u32 = 0x00fd;
 pub const CLASS_SEMAPHORE_SURFACE: u32 = 0x00da;
+const CLASS_MEMORY_MAPPER: u32 = 0x00fe;
 pub const CLASS_CONFIDENTIAL_COMPUTE: u32 = 0xcb33;
 pub const CMD_DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
 pub const CMD_DEBUG_READ_ALL_SM_ERROR_STATES: u32 = 0x83de_030c;
@@ -3551,6 +3552,7 @@ pub enum Kind {
     EngineObject,
     DisplayEngine,
     SemaphoreSurface,
+    MemoryMapper,
     /// 0x79; its registration is in the event table.
     Event,
 }
@@ -3648,6 +3650,14 @@ impl SemaphoreMemory {
     }
 }
 
+struct MemoryMapper {
+    client: u32,
+    handle: u32,
+    notification: memory::Object,
+    semaphore: SemaphoreMemory,
+    submitted: Option<SemaphoreMemory>,
+}
+
 struct DmaWindow {
     client: u32,
     handle: u32,
@@ -3663,6 +3673,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     dma_windows: Slab<DmaWindow, 0, A>,
     semaphore_surfaces: Slab<SemaphoreSurface, 0, A>,
     semaphore_bindings: Slab<SemaphoreBinding, 0, A>,
+    memory_mappers: Slab<MemoryMapper, 0, A>,
     p2p: Slab<P2pEntry, 0, A>,
     p2p_links: Slab<P2pLinkEntry, 0, A>,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
@@ -3690,6 +3701,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_windows: Slab::new(),
             semaphore_surfaces: Slab::new(),
             semaphore_bindings: Slab::new(),
+            memory_mappers: Slab::new(),
             p2p: Slab::new(),
             p2p_links: Slab::new(),
             memory: memory::Table::new(),
@@ -3820,6 +3832,25 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
     }
+    fn release_memory_mapper(&mut self, client: u32, handle: u32, os: &mut dyn OsMemory) {
+        let Some(mapper) = self.memory_mappers.iter_mut().find(|slot| {
+            slot.as_ref().is_some_and(|mapper| mapper.client == client && mapper.handle == handle)
+        }).and_then(Option::take) else {
+            return;
+        };
+        let refs = [
+            Some(mapper.notification),
+            Some(mapper.semaphore.object(client, handle)),
+            mapper.submitted.map(|submitted| submitted.object(client, handle)),
+        ];
+        for allocation in refs.into_iter().flatten() {
+            self.memory.unpin_export(allocation.gpu, allocation.backing);
+            if !self.memory.has_backing_ref(allocation.gpu, allocation.backing) {
+                memory::release(&allocation, os);
+            }
+        }
+    }
+
     /// The first device bound to `gpu_id`, in table order.
     pub fn device_on(&self, gpu_id: u32) -> Option<Entry> {
         self.entries
@@ -4395,6 +4426,54 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let result = self.child(object, Kind::SemaphoreSurface);
         if result != status::OK {
             self.classes.release_semaphore_surface(object.client, object.handle, self.os);
+        }
+        result
+    }
+
+    fn memory_mapper(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
+        let client = object.client;
+        let handle = object.handle;
+        let Some(parent) = self.classes.find(client, object.parent)
+            .filter(|entry| entry.kind == Kind::Subdevice)
+        else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        let surface = get(params, 0);
+        let Some(semaphore) = self.classes.semaphore_memory(client, surface, false)
+            .filter(|semaphore| semaphore.gpu == parent.gpu_id)
+        else {
+            return status::INVALID_OBJECT_HANDLE;
+        };
+        let submitted = self.classes.semaphore_memory(client, surface, true);
+        let Some(notification) = self.classes.memory.find(client, get(params, 8))
+            .filter(|memory| memory.gpu == parent.gpu_id)
+        else {
+            return status::INVALID_OBJECT_HANDLE;
+        };
+        let offset = quad(params, 16);
+        if get(params, 4) == 0 || offset & 3 != 0
+            || offset.checked_add(4).is_none_or(|end| end > notification.size)
+            || !matches!(notification.backing, Backing::System { .. } | Backing::Video { .. })
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(slot) = self.classes.memory_mappers.ensure_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        let refs = [Some(notification), Some(semaphore.object(client, handle)),
+            submitted.map(|submitted| submitted.object(client, handle))];
+        for (index, allocation) in refs.iter().flatten().enumerate() {
+            if !self.classes.memory.pin_export(allocation.gpu, allocation.backing) {
+                for previous in refs.iter().flatten().take(index) {
+                    self.classes.memory.unpin_export(previous.gpu, previous.backing);
+                }
+                return status::INSUFFICIENT_RESOURCES;
+            }
+        }
+        *slot = Some(MemoryMapper { client, handle, notification, semaphore, submitted });
+        let result = self.child(object, Kind::MemoryMapper);
+        if result != status::OK {
+            self.classes.release_memory_mapper(client, handle, self.os);
         }
         result
     }
@@ -5279,6 +5358,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_FAULT_BUFFER_MAXWELL => self.child(object, Kind::BinaryApi),
             CLASS_CONFIDENTIAL_COMPUTE => self.child(object, Kind::ConfidentialCompute),
             CLASS_SEMAPHORE_SURFACE => self.semaphore_surface(object, params),
+            CLASS_MEMORY_MAPPER => self.memory_mapper(object, params),
             vaspace::CLASS_VASPACE => self.va_space(object, params),
             CLASS_P2P => self.p2p_object(object, params),
             vaspace::CLASS_THIRD_PARTY_P2P => self.third_party_p2p(object, params),
@@ -5471,6 +5551,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
         if object.class == CLASS_SEMAPHORE_SURFACE {
             self.classes.release_semaphore_surface(object.client, object.handle, self.os);
+        }
+        if object.class == CLASS_MEMORY_MAPPER {
+            self.classes.release_memory_mapper(object.client, object.handle, self.os);
         }
         if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
             // The object's CPU mappings end with it, in the order they were made.
