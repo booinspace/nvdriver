@@ -235,12 +235,10 @@ impl Ga10xGpu {
         params: &mut [u8],
     ) -> Result<u32, i32> {
         let h = RM_ALLOC_HEADER_BYTES;
-        // R620 adds trailing fields to these allocation structures. The
-        // legacy prefix keeps its layout. The fields owned by kernel RM
-        // start zeroed, so GSP RM can assign the channel-group ID itself.
+        // R620 adds subcontext allocation fields after the legacy prefix.
+        // Channel-group allocation supplies its host group ID explicitly.
         let len = if self.wire_abi() == GspAbiVersion::R620 {
             match (class, params.len()) {
-                (0xa06c, 20) => 32,
                 (0x9067, 12) => 16,
                 (_, len) => len,
             }

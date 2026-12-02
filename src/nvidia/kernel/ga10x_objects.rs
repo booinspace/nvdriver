@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use crate::dma::LinuxDma;
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
-use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::{ga10x_gsp as fw, gsp_rpc::GspAbiVersion};
 
 unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
@@ -28,6 +28,11 @@ const MAX_SHARE: usize = 256;
 const MAX_VAS: usize = 64;
 const CHIDS: usize = 2048;
 const CHID_MIN: usize = 8;
+// R620 reserves group ID 0 for GSP. The host's golden context uses ID 1.
+const GOLD_GROUP_ID: u32 = 1;
+const FIRST_CLIENT_GROUP_ID: u32 = GOLD_GROUP_ID + 1;
+const GROUP_ID_VALID: u32 = 1 << 16;
+const CHANNEL_GROUP_ID_VALID: u32 = 1 << 24;
 
 /// GR context buffers a channel group gets at its first GR object (PROMOTE_CTX MAIN, PM, PATCH).
 /// Ampere/Ada default `[0x19_6000, 0x1_1b00, 0x5000]`; scaled cleanly for Hopper/Blackwell.
@@ -106,6 +111,7 @@ struct Chan {
     /// (`hObjectError`, 0 = none). The channel goes before either of them (`channel_using_memory`).
     userd_mem: u32,
     userd_pa: u64,
+    process: u32,
     err_mem: u32,
 }
 
@@ -174,6 +180,21 @@ impl Objects {
 
     fn free_chid(&self, from: usize) -> Option<usize> {
         (from..CHIDS).find(|&i| !self.chid_used(i))
+    }
+
+    fn free_client_chid(&self, mut from: usize, process: u32) -> Option<usize> {
+        while let Some(chid) = self.free_chid(from) {
+            // The hardware USERD isolation unit is one 4 KiB page, or eight channels.
+            let page = chid / 8;
+            if self.chan.iter().any(|channel| channel.handle != 0
+                && channel.chid as usize / 8 == page && channel.process != process)
+            {
+                from = (page + 1) * 8;
+            } else {
+                return Some(chid);
+            }
+        }
+        None
     }
 }
 
@@ -584,7 +605,23 @@ pub(crate) fn tsg_alloc(
     if st != 0 || size == 0 || size > 0x4_0000 {
         return Ok(if st != 0 { st } else { ST_INVALID_STATE });
     }
-    let st = g.rm_alloc(client, parent, object, 0xa06c, params)?;
+    let st = if g.wire_abi() == GspAbiVersion::R620 {
+        let mut wire = [0; 32];
+        let len = params.len().min(wire.len());
+        fw::copy(&mut wire[..len], &params[..len]);
+        // NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS.internalFlags.
+        let id = FIRST_CLIENT_GROUP_ID + slot as u32;
+        fw::wr32(&mut wire, 28, GROUP_ID_VALID | id).map_err(|_| EINVAL)?;
+        let st = g.rm_alloc(client, parent, object, 0xa06c, &mut wire)?;
+        if st == 0 {
+            // Host-selected group IDs are private to kernel RM.
+            let prefix = len.min(28);
+            fw::copy(&mut params[..prefix], &wire[..prefix]);
+        }
+        st
+    } else {
+        g.rm_alloc(client, parent, object, 0xa06c, params)?
+    };
     if st != 0 {
         return Ok(st);
     }
@@ -757,6 +794,44 @@ pub(crate) fn channel_alloc(
     userd_pa: u64,
     error: Option<ErrorNotifier>,
 ) -> Result<u32, i32> {
+    use nv_rs_core::rmapi::status;
+    let process = unsafe { nv_rs_os_tgid() };
+    let r620 = g.wire_abi() == GspAbiVersion::R620;
+    let mut from = CHID_MIN;
+    // GSP can reject a specific fixed ID while another eligible slot is free.
+    // A transport error does not establish that its old allocation is gone.
+    let attempts = if r620 && implicit { 8 } else { 1 };
+    for _ in 0..attempts {
+        let chid = if r620 {
+            g.objs.free_client_chid(from, process)
+        } else {
+            g.objs.free_chid(from)
+        }.ok_or(ENOSPC)?;
+        let result = channel_alloc_at(g, client, parent, implicit, object, class,
+                                      user, userd_pa, error.as_ref(), chid as u32, process);
+        if result != Ok(status::INSERT_DUPLICATE_NAME.0) {
+            return result;
+        }
+        from = chid + 1;
+    }
+    Ok(status::INSERT_DUPLICATE_NAME.0)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn channel_alloc_at(
+    g: &mut Ga10xGpu,
+    client: u32,
+    parent: u32,
+    implicit: bool,
+    object: u32,
+    class: u32,
+    user: &mut [u8],
+    userd_pa: u64,
+    error: Option<&ErrorNotifier>,
+    chid: u32,
+    process: u32,
+) -> Result<u32, i32> {
     let t = if implicit {
         if fw::rd32(user, 0x18) != Ok(0) {
             return Ok(nv_rs_core::rmapi::status::INVALID_ARGUMENT.0);
@@ -771,7 +846,6 @@ pub(crate) fn channel_alloc(
         .iter()
         .position(|c| c.handle == 0)
         .ok_or(ENOSPC)?;
-    let chid = g.objs.free_chid(CHID_MIN).ok_or(ENOSPC)? as u32;
     let (userd_memory, _, shift) = g.channel_offsets();
     let mut pb = crate::ga10x_mem::params(0x170 + shift)?;
     let p = &mut pb.get()[..0x170 + shift];
@@ -779,7 +853,7 @@ pub(crate) fn channel_alloc(
     let admin = unsafe { nv_rs_os_capable_admin() };
     let mut flags = fw::rd32(p, 0x14).unwrap_or(0);
     let rq = ((flags >> 4) & 1) as usize;
-    flags &= !((0x3ff << 12) | (0x7 << 8) | (1 << 5));
+    flags &= !((0x3fff << 8) | (1 << 5));
     flags |= (1 << 21) | (chid / 8) << 12 | (chid % 8) << 8;
     if admin {
         flags |= 1 << 5;
@@ -813,13 +887,18 @@ pub(crate) fn channel_alloc(
         1,
         0,
     )?; // mthdbufMem
-    if let Some(err) = &error {
+    if let Some(err) = error {
         put_memdesc(p, 0xf8 + shift, err.dma, err.size, 1, 0)?; // errorNotifierMem
     }
     // ErrorNotifierType from g_kernel_channel_nvoc.h: NONE, CTXDMA, MEMORY.
-    let notifier = error.as_ref().map_or(1, |err| if err.context_dma { 2 } else { 3 });
-    fw::wr32(p, 0xf4 + shift, u32::from(admin) | notifier << 2 | 1 << 4).map_err(e)?;
-    fw::wr32(p, 0x128 + shift, unsafe { nv_rs_os_tgid() }).map_err(e)?;
+    let notifier = error.map_or(1, |err| if err.context_dma { 2 } else { 3 });
+    let group_id = if implicit && g.wire_abi() == GspAbiVersion::R620 {
+        CHANNEL_GROUP_ID_VALID | (FIRST_CLIENT_GROUP_ID + t as u32) << 8
+    } else {
+        0
+    };
+    fw::wr32(p, 0xf4 + shift, u32::from(admin) | notifier << 2 | 1 << 4 | group_id).map_err(e)?;
+    fw::wr32(p, 0x128 + shift, process).map_err(e)?;
     let result = g.rm_alloc(client, parent, object, class, p);
     if implicit && root_has_graphics_trace() {
         ga10x_gsp::note(g.pci, b"implicit channel (handle, group, ChID, status)\0",
@@ -849,6 +928,7 @@ pub(crate) fn channel_alloc(
         c.err_index = 1;
         c.userd_mem = fw::rd32(user, userd_memory).unwrap_or(0);
         c.userd_pa = userd_pa;
+        c.process = process;
         if let Some(err) = error {
             c.err = err.token;
             c.err_mem = err.memory;
@@ -1136,7 +1216,12 @@ fn golden_run(
         put_memdesc(p, 0xc0 + shift, inst, 0x200, 2, 1)?;
         put_memdesc(p, 0xd8 + shift, mthd, mthd_size, 1, 0)?;
         fw::wr32(p, 0xf0 + shift, GOLD_GROUP).map_err(e)?;
-        fw::wr32(p, 0xf4 + shift, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
+        let group_id = if g.wire_abi() == GspAbiVersion::R620 {
+            CHANNEL_GROUP_ID_VALID | GOLD_GROUP_ID << 8
+        } else {
+            0
+        };
+        fw::wr32(p, 0xf4 + shift, 0x16 | group_id).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
         fw::wr32(p, 0x128 + shift, unsafe { nv_rs_os_tgid() }).map_err(e)?;
         let st = g.rm_alloc(GOLD_CLIENT, GOLD_DEVICE, GOLD_CHAN, chan_class, p)?;
         ga10x_gsp::note(
@@ -1716,7 +1801,7 @@ pub(crate) fn bind_channel(
 /// present, the first two non-GR CEs given SYSMEM_READ and SYSMEM_WRITE).
 #[inline(never)]
 pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
-    let r620 = g.wire_abi() == nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620;
+    let r620 = g.wire_abi() == GspAbiVersion::R620;
     if !r620 && g.mem.info.engine_caps[0] == 0 {
         return;
     }
