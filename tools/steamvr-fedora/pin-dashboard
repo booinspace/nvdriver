@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Restart only SteamVR's dashboard helper on the NVIDIA GPU."""
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+
+def proc(pid, field):
+    return Path(f"/proc/{pid}/{field}")
+
+
+def running(pid):
+    try:
+        return not proc(pid, "stat").read_text().split(") ", 1)[1].startswith("Z")
+    except FileNotFoundError:
+        return False
+
+
+def compositor_running(uid):
+    result = subprocess.run(["pgrep", "-u", str(uid), "-x", "vrcompositor"],
+                            capture_output=True, text=True)
+    return any(running(int(pid)) for pid in result.stdout.split())
+
+
+def wait_for_exit(pid, timeout):
+    deadline = time.monotonic() + timeout
+    while running(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.1)
+    return True
+
+
+def main():
+    server, uid, gid, home = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4])
+    if proc(server, "comm").read_text().strip() != "vrserver" or proc(server, "status").stat().st_uid != uid:
+        raise SystemExit("SteamVR's server changed before dashboard setup")
+    cwd = home / ".local/share/Steam/steamapps/common/SteamVR/bin/vrwebhelper/linux64"
+    server_mount = os.readlink(proc(server, "ns/mnt"))
+    argv = None
+    for _ in range(60):
+        result = subprocess.run(["pgrep", "-u", str(uid), "-x", "vrwebhelper"],
+                                capture_output=True, text=True)
+        for pid in map(int, result.stdout.split()):
+            try:
+                args = proc(pid, "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+                if (b"-forceOnPaint=cpu" in args and os.readlink(proc(pid, "cwd")) == str(cwd)
+                        and os.readlink(proc(pid, "ns/mnt")) == server_mount):
+                    old, argv = pid, args
+                    break
+            except FileNotFoundError:
+                continue
+        if argv:
+            break
+        if not running(server):
+            return 1
+        time.sleep(.1)
+    if not argv:
+        print("Dashboard helper did not appear; keeping the server running.", flush=True)
+        return 1
+
+    current = dict(e.split(b"=", 1) for e in proc(old, "environ").read_bytes().split(b"\0") if b"=" in e)
+    base = b"/usr/lib/pressure-vessel/overrides/share/"
+    icd = base + b"vulkan/icd.d/nvidia_icd.x86_64.json"
+    egl = base + b"glvnd/egl_vendor.d/10_nvidia.json"
+    if current.get(b"VK_DRIVER_FILES") == icd and current.get(b"__EGL_VENDOR_LIBRARY_FILENAMES") == egl:
+        return 0
+    root = proc(server, "root")
+    if not all((root / os.fsdecode(p).lstrip("/")).exists() for p in (icd, egl)):
+        print("NVIDIA manifests are missing inside SteamVR's runtime.", flush=True)
+        return 1
+    pinned = current | {
+        b"VK_DRIVER_FILES": icd,
+        b"VK_ICD_FILENAMES": icd,
+        b"__EGL_VENDOR_LIBRARY_FILENAMES": egl,
+        b"__GLX_VENDOR_LIBRARY_NAME": b"nvidia",
+        b"__NV_PRIME_RENDER_OFFLOAD": b"1",
+        b"__VK_LAYER_NV_optimus": b"NVIDIA_only",
+    }
+    pinned.pop(b"VK_LOADER_DRIVERS_SELECT", None)
+    cache = home / ".cache/SteamVR/htmlcache"
+
+    def clear_stale_lock():
+        lock = cache / "SingletonLock"
+        if lock.is_symlink():
+            pid = os.readlink(lock).rsplit("-", 1)[-1]
+            if not pid.isdigit() or running(int(pid)):
+                raise SystemExit("Dashboard browser still owns its cache lock")
+            for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+                entry = cache / name
+                if entry.is_symlink():
+                    entry.unlink()
+
+    def launch(env):
+        read_fd, write_fd = os.pipe()
+        # Read the saved environment only after nsenter drops privileges.
+        command = [
+            "/usr/bin/nsenter", "-t", str(server), "--mount", "--root",
+            "--wdns=" + str(cwd), "--setuid=" + str(uid), "--setgid=" + str(gid),
+            "--", "/bin/bash", "--noprofile", "--norc", "-c",
+            'fd=$1; shift; while IFS= read -r -d "" -u "$fd" entry; do export "$entry"; done; exec {fd}<&-; exec "$@"',
+            "vrwebhelper", str(read_fd), *argv,
+        ]
+        try:
+            child = subprocess.Popen(command, env={"PATH": "/usr/bin:/bin"}, pass_fds=(read_fd,))
+        except BaseException:
+            os.close(write_fd)
+            raise
+        finally:
+            os.close(read_fd)
+        with os.fdopen(write_fd, "wb") as stream:
+            stream.write(b"\0".join(k + b"=" + v for k, v in env.items()) + b"\0")
+        return child
+
+    if compositor_running(uid):
+        print("Dashboard GPU selection needs to run before the compositor starts.", flush=True)
+        return 1
+    try:
+        with os.fdopen(os.pidfd_open(old), "rb") as process:
+            signal.pidfd_send_signal(process.fileno(), signal.SIGTERM)
+            if not wait_for_exit(old, 6) and not compositor_running(uid):
+                print(f"Dashboard helper PID {old} ignored SIGTERM; stopping it before the compositor starts.",
+                      flush=True)
+                signal.pidfd_send_signal(process.fileno(), signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if not wait_for_exit(old, 2):
+        print("Original dashboard helper did not exit.", flush=True)
+        return 1
+    clear_stale_lock()
+    child = launch(pinned)
+    print(f"NVIDIA dashboard helper PID {child.pid}", flush=True)
+    try:
+        child.wait(timeout=4)
+    except subprocess.TimeoutExpired:
+        return 0
+    clear_stale_lock()
+    child = launch(current)
+    print(f"NVIDIA launch exited early; restored dashboard helper PID {child.pid}", flush=True)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

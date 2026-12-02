@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+steam="$HOME/.local/share/Steam"
+vr="$steam/steamapps/common/SteamVR"
+legacy="$steam/steamapps/common/LegacySteamRuntime/steam-runtime/run.sh"
+logs="$steam/logs"
+layer="${NVDRIVER_STEAMVR_LAYER_DIR:-$script_dir/../steamvr-depth-layer}"
+dashboard_helper="$script_dir/pin-dashboard"
+uid=$(id -u)
+user_name=$(id -un)
+runtime="${XDG_RUNTIME_DIR:-/run/user/$uid}"
+
+if pgrep -u "$uid" -x vrcompositor >/dev/null; then
+    echo "SteamVR's compositor is already running."
+    exit 0
+fi
+exec 9>"$runtime/nvdriver-steamvr-launch.lock"
+flock -n 9 || { echo "Another SteamVR launcher is still starting the server or compositor. Use its terminal."; exit 1; }
+if [[ "$uid" == 0 || ! -x "$vr/bin/vrstartup.sh" ||
+      ! -x "$legacy" || ! -r "$script_dir/sys-module-view" ||
+      ! -r "$layer/libnvdriver_depth_probe.so" ||
+      ! -r "$layer/VkLayer_nvdriver_depth_probe.json" ||
+      ! -d /sys/module/nvidia_rs ]]; then
+    echo "The local SteamVR runtime, nvdriver, or Vulkan layer is missing." >&2
+    exit 1
+fi
+
+session=$(systemctl --user show-environment)
+session_var() { sed -n "s/^$1=//p" <<<"$session"; }
+wayland=$(session_var WAYLAND_DISPLAY)
+if [[ -z "$wayland" || ! -S "$runtime/$wayland" ]]; then
+    echo "No active Wayland session was found." >&2
+    exit 1
+fi
+in_desktop_session() {
+    sudo -n unshare --mount --propagation private sh "$script_dir/sys-module-view" "$user_name" env \
+        XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+        DISPLAY="$(session_var DISPLAY)" WAYLAND_DISPLAY="$wayland" \
+        XAUTHORITY="$(session_var XAUTHORITY)" \
+        XDG_CURRENT_DESKTOP="$(session_var XDG_CURRENT_DESKTOP)" \
+        XDG_SESSION_TYPE=wayland "$@"
+# Only this launcher owns the lock. SteamVR processes can outlive it.
+} 9>&-
+
+sudo -n true 2>/dev/null || sudo -v
+if ! pgrep -u "$uid" -x vrserver >/dev/null; then
+    # Steam's VR Gamepad UI can submit blank panels on this mixed-GPU setup.
+    # SteamVR reads this setting when the server starts.
+    python3 - "$steam/config/steamvr.vrsettings" <<'PY'
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+path = Path(sys.argv[1])
+try:
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    mode = stat.S_IMODE(path.stat().st_mode)
+except FileNotFoundError:
+    settings = {}
+    mode = 0o600
+
+dashboard = settings.setdefault("dashboard", {})
+if dashboard.get("allowVRGamepadUI") is not False:
+    dashboard["allowVRGamepadUI"] = False
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            os.fchmod(output.fileno(), mode)
+            json.dump(settings, output, ensure_ascii=False, indent=3, separators=(",", " : "))
+            output.write("\n")
+            output.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+PY
+    in_desktop_session "$vr/bin/vrstartup.sh" >"$logs/nvdriver-vrstartup.log" 2>&1 &
+    for ((i=0; i<80; i++)); do
+        if pgrep -u "$uid" -x vrserver >/dev/null; then break; fi
+        sleep 0.25
+    done
+fi
+if ! server=$(pgrep -n -u "$uid" -x vrserver); then
+    echo "SteamVR server did not start. See $logs/nvdriver-vrstartup.log." >&2
+    exit 1
+fi
+
+if [[ -x "$dashboard_helper" ]]; then
+    for attempt in 1 2; do
+        if sudo -n /usr/bin/python3 "$dashboard_helper" "$server" "$uid" "$(id -g)" "$HOME" 3>&- 9>&-; then
+            break
+        fi
+        if [[ "$attempt" == 2 ]]; then
+            echo "Dashboard GPU selection did not complete. See $logs/nvdriver-dashboard-gpu.log." >&3
+        fi
+    done 3>&2 >"$logs/nvdriver-dashboard-gpu.log" 2>&1
+fi
+
+echo "Connect the Galaxy XR through Steam Link. Waiting up to two minutes."
+for ((i=0; i<240; i++)); do
+    if pgrep -u "$uid" -x vrcompositor >/dev/null; then
+        echo "A compositor already started. Close SteamVR and rerun this launcher if it did not load the layer." >&2
+        exit 1
+    fi
+    if ! pgrep -u "$uid" -x vrserver >/dev/null; then
+        echo "SteamVR server exited. See $logs/vrserver.txt." >&2
+        exit 1
+    fi
+    if [[ -r "$logs/driver_vrlink.txt" ]] && awk '
+        /SVLDriver::Init\(\) Complete|SVLServer::Shutdown\(\)|Connection (inactive|closed|lost)|[Dd]isconnecting/ {active=0}
+        /Connection active at/ {active=1}
+        END {exit !active}
+    ' "$logs/driver_vrlink.txt"; then
+        echo "Headset connected. Launching the compositor with the Vulkan layer."
+        in_desktop_session env SteamAppId=250820 SteamGameId=250820 \
+            "$legacy" "$vr/bin/vrenv.sh" env SDL_VIDEODRIVER=x11 \
+            VK_ADD_LAYER_PATH="$layer" VK_LOADER_LAYERS_ENABLE=VK_LAYER_NVDRIVER_depth_probe \
+            "$vr/bin/linux64/vrcompositor" 2>&1 | tee "$logs/nvdriver-vrcompositor.log" 9>&-
+        exit
+    fi
+    sleep 0.5
+done
+echo "Timed out waiting for the headset. SteamVR's server is still running." >&2
+exit 1

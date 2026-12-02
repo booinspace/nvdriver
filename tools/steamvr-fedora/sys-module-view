@@ -1,0 +1,29 @@
+#!/bin/sh
+# Run under unshare --mount --propagation private.
+set -eu
+user=$1
+shift
+work=$(mktemp -d /run/nvdriver-vulkan.XXXXXXXX)
+view="$work/view"
+host="$view/.nvdriver-host"
+
+cleanup() {
+    umount --recursive /sys/module 2>/dev/null || true
+    umount "$host" 2>/dev/null || true
+    find "$view" -maxdepth 1 -type l -delete
+    rmdir "$host" "$view" "$work"
+}
+trap cleanup EXIT
+
+chmod 0755 "$work"
+mkdir -p "$host"
+mount --bind /sys/module "$host"
+for path in "$host"/*; do
+    ln -s ".nvdriver-host/${path##*/}" "$view/${path##*/}"
+done
+ln -sfn .nvdriver-host/nvidia_rs "$view/nvidia"
+if [ ! -e "$view/nvidia_uvm" ]; then
+    ln -s .nvdriver-host/nvidia_rs_uvm_bridge "$view/nvidia_uvm"
+fi
+mount --rbind "$view" /sys/module
+runuser -u "$user" -- "$@"
