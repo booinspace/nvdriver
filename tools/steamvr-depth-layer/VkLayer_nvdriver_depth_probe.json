@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_NVDRIVER_depth_probe",
+    "type": "GLOBAL",
+    "library_path": "./libnvdriver_depth_probe.so",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "nvdriver D24S8 allocation diagnostic"
+  }
+}
